@@ -1,0 +1,14 @@
+.app-shell[hidden], .environment-setup[hidden], .environment-setup [hidden] { display: none !important; }
+.environment-setup { min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px; }
+.environment-content { width: min(100%, 36rem); padding: clamp(16px, 5vw, 36px); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
+.environment-brand, .environment-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.environment-brand { font-weight: 700; margin-bottom: 18px; }
+.environment-content h1 { font-size: clamp(1.4rem, 4vw, 2rem); }
+.environment-content p { color: var(--muted); line-height: 1.5; }
+.environment-content label { display: block; font-weight: 600; margin: 18px 0 6px; }
+.environment-content select, .environment-content progress { width: 100%; }
+.environment-content progress { accent-color: #087857; }
+.environment-content ul { list-style: none; padding: 0; margin: 12px 0; border-top: 1px solid var(--line); }
+.environment-content li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: .82rem; }
+.environment-content li span:last-child { color: var(--muted); }
+.environment-status { min-height: 1.5em; }

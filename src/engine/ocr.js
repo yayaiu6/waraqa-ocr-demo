@@ -42,6 +42,10 @@ export class OcrEngine {
     return manifest.recognizers;
   }
 
+  prepareEnvironment(version, cacheOnly) {
+    return this.#request("prepareEnvironment", { version, cacheOnly });
+  }
+
   recognize(lines, version = "v1-int8") {
     return this.#request("recognize", { lines, version });
   }

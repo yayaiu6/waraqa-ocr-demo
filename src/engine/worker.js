@@ -33,6 +33,7 @@ let tableSession;
 let layoutSession;
 let coupletSession;
 let sharedAbort;
+let setupCacheOnly = false;
 let inferenceMs;
 let requestEvents;
 const lifecycle = { loads: {}, sessions: {}, releases: 0 };
@@ -40,11 +41,12 @@ const lifecycle = { loads: {}, sessions: {}, releases: 0 };
 async function loadSession(name, model, progressStage, signal, prepare = (buffer) => buffer, optimization = "all") {
   stage("model:loading", { phase: "initialization", model: name, modelLabel: model.label });
   const start = performance.now();
-  const blob = await ensureModel(model, (progress) => post("progress", { stage: progressStage, ...progress }), signal);
+  const blob = await ensureModel(model, (progress) => post("progress", { stage: progressStage, model: name, ...progress }), signal, { cacheOnly: setupCacheOnly });
   const acquired = performance.now();
   const data = prepare(await blob.arrayBuffer());
   signal.throwIfAborted();
   const creating = performance.now();
+  stage("model:initializing", { model: name, modelLabel: model.label, phase: "initialization" });
   const created = await ort.InferenceSession.create(data, {
     executionProviders: ["wasm"], graphOptimizationLevel: optimization,
   });
@@ -564,6 +566,34 @@ self.onmessage = async ({ data }) => {
     return;
   }
   if (data.type === "cancel") { cancelled = true; sharedAbort?.abort(); return; }
+  if (data.type === "prepareEnvironment") {
+    const controller = new AbortController();
+    const { signal } = controller;
+    sharedAbort = controller;
+    setupCacheOnly = data.cacheOnly;
+    activePageNumber = undefined;
+    try {
+      if (typeof OffscreenCanvas === "undefined" || typeof WebAssembly === "undefined" || !crypto.subtle) {
+        throw new Error("This browser does not support the required canvas, WebAssembly or integrity checks.");
+      }
+      await ensureLoaded(data.version, signal);
+      const models = manifest.documentModels;
+      detectorSession ??= await loadSession("lines", models.lines, "detector-download", signal);
+      layoutSession ??= await loadSession("layout", models.layout, "layout-download", signal);
+      tableSession ??= await loadSession("tables", models.tables, "table-download", signal, prepareTableModel, "disabled");
+      coupletSession ??= await loadSession("couplets", models.couplets, "couplet-download", signal);
+      await vision();
+      signal.throwIfAborted();
+      post("result", { requestType: data.type, version: modelVersion });
+    } catch (error) {
+      const failure = signal.aborted ? signal.reason : error;
+      post("error", { requestType: data.type, message: failure.message, name: failure.name });
+    } finally {
+      setupCacheOnly = false;
+      sharedAbort = undefined;
+    }
+    return;
+  }
   if (data.type === "renderBook") {
     try {
       const { renderBook } = await import("./book.js");

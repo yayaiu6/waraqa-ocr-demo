@@ -1,5 +1,7 @@
 import "./styles.css";
 import "./ui/workbench.css";
+import "./ui/setup.css";
+import { createSetup } from "./ui/setup.js";
 import { loadDocument } from "./engine/ingest.js";
 import { OcrEngine } from "./engine/ocr.js";
 import { toMarkdown, toStructuredJson } from "./engine/document.js";
@@ -109,6 +111,12 @@ app.innerHTML = `
   </div>`;
 
 const $ = (selector) => document.querySelector(selector);
+const environment = createSetup(app, engine, manifest, (version, setupMs) => {
+  state.version = version;
+  state.setupMs = setupMs;
+  $("#model-select").value = version;
+  try { localStorage.setItem("waraqa-model", version); } catch {}
+});
 new ResizeObserver(() => redrawViewer()).observe($("#viewer"));
 state.tab = "preview";
 $(".topbar-right").prepend($(".pipeline-actions"));
@@ -498,7 +506,7 @@ function updateOutput() {
 const previewUrls = [];
 
 async function openFiles(files) {
-  if (state.running) return;
+  if (state.running || environment.active) return;
   hideNotice();
   const file = files[0];
   if (!file) return;
@@ -684,7 +692,7 @@ function renderPipeline(event) {
 }
 
 async function processDocument() {
-  if (!state.source || state.running) return;
+  if (!state.source || state.running || environment.active) return;
   hideNotice();
   state.running = true; state.cancelled = false; state.startedAt = performance.now();
   state.done = false; state.failed = false; state.events = []; state.activeStage = null; state.completedPages = 0;
@@ -800,6 +808,10 @@ $("#engine-status").textContent = `Loading ${manifest.recognizers[state.version]
 }
 
 engine.onEvent = (event) => {
+  if (environment.active) {
+    environment.event(event);
+    return;
+  }
   if (event.detections || event.regions) {
     const page = state.pages.find((candidate) => candidate.pageNumber === event.pageNumber);
     if (page) {
@@ -870,8 +882,10 @@ $("#cancel-btn").onclick = () => {
 };
 $("#model-select").value = state.version;
 $("#model-select").onchange = (event) => {
-  state.version = event.target.value;
-  try { localStorage.setItem("waraqa-model", state.version); } catch {}
+  const version = event.target.value;
+  if (version === state.version) return;
+  $(".model-dialog")?.close();
+  void environment.open(version);
 };
 $("#zoom-in").onclick = () => { state.zoom = Math.min(3, state.zoom + .15); redrawViewer(); $("#zoom-value").textContent = `${Math.round(state.zoom * 100)}%`; };
 $("#zoom-out").onclick = () => { state.zoom = Math.max(.4, state.zoom - .15); redrawViewer(); $("#zoom-value").textContent = `${Math.round(state.zoom * 100)}%`; };
@@ -940,6 +954,11 @@ async function showModels() {
   dialog.setAttribute("aria-labelledby", "models-title");
   dialog.innerHTML = `<div class="dialog"><h2 id="models-title">Models & settings</h2><p>Stored files are checked for integrity before use. A stored file does not indicate an initialized session.</p>${entries.map(([key, model]) => `<div class="model-item"><div>${model.label}<small>${(model.size / 1048576).toFixed(1)} MB · <span role="status">${keys.has(model.url) ? "Cached" : "Not downloaded"}</span></small></div><button class="button" data-model="${key}" ${state.running ? "disabled" : ""}>${keys.has(model.url) ? "Remove download" : "Download"}</button></div>`).join("")}<button class="button" id="close-models">Done</button></div>`;
   document.body.append(dialog);
+  if (Number.isFinite(state.setupMs)) {
+    const timing = document.createElement("p");
+    timing.textContent = `Last environment setup: ${(state.setupMs / 1000).toFixed(1)} s. Document processing is timed separately.`;
+    dialog.querySelector(".dialog p").after(timing);
+  }
   const preferences = $(".process-panel");
   dialog.querySelector(".dialog p").after(preferences);
   dialog.showModal();
@@ -1001,3 +1020,4 @@ async function showModels() {
 if ("serviceWorker" in navigator && import.meta.env.PROD) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
+void environment.open(state.version);
