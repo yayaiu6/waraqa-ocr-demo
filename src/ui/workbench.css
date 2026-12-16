@@ -81,6 +81,9 @@
 .app-shell.empty-state .workspace .left-column { justify-content: center; }
 .app-shell.empty-state .dropzone { width: min(600px, 100%); align-self: center; padding-block: clamp(24px, 7vh, 72px); background: var(--panel); }
 .app-shell.empty-state .dropzone h2 { font-size: clamp(1.3rem, 3vw, 2rem); letter-spacing: -.03em; }
+.upload-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; }
+#sample-status { margin-top: 10px; color: var(--muted); font-size: .85rem; }
+#sample-status:empty { display: none; }
 .app-shell.empty-state .mobile-workspace-tabs { display: none; }
 @media (max-width: 767px) {
   .app-shell .workspace { display: block; overflow: auto; }

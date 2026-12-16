@@ -44,7 +44,9 @@ app.innerHTML = `
          <div class="document-toolbar"><div class="section-head"><div><div class="eyebrow">Workspace</div><h1>Your document</h1></div></div><div class="toolbar-actions"><button class="button" id="replace-doc">${icons.upload} Open document</button><span class="toolbar-file" id="toolbar-file">No document open</span><button class="button icon clear-document" id="remove-file" aria-label="Remove document" hidden>×</button></div><div class="loaded-file-bar" id="loaded-file-bar" hidden><div class="file-icon">${icons.file}</div><div class="file-info"><div class="file-name" id="file-name"></div><div class="file-detail" id="file-detail"></div></div></div></div>
          <div class="notice" id="notice" role="status"></div>
         <div class="dropzone" id="dropzone" role="region" aria-label="Choose document to process">
-          <div class="drop-icon">${icons.upload}</div><h2>Drop a file to get started</h2><p>or browse files from your device</p><button class="button" id="browse-btn">Choose file</button>
+           <div class="drop-icon">${icons.upload}</div><h2>Drop a file to get started</h2><p>or browse files from your device</p>
+           <div class="upload-actions"><button class="button" id="browse-btn">Choose file</button><button class="button" id="sample-btn" type="button">Try a sample document</button></div>
+           <div id="sample-status" role="status"></div>
            <div class="support-note">PDF or image · up to 100 MB · stays on this device</div>
         </div>
          <input type="file" id="file-input" accept="application/pdf,image/*" hidden />
@@ -505,16 +507,31 @@ function updateOutput() {
 }
 const previewUrls = [];
 
-async function openFiles(files) {
-  if (state.running || environment.active) return;
+async function openFiles(files, { sample = false } = {}) {
+  if (state.running || state.openingDocument || environment.active) return;
+  if (!sample && !files[0]) return;
   hideNotice();
-  const file = files[0];
-  if (!file) return;
-  if (file.size > 100 * 1024 * 1024) { notice("This file is larger than 100 MB. Split it into smaller documents before processing.", true); return; }
+  state.openingDocument = true;
+  const sampleStatus = $("#sample-status");
+  $("#sample-btn").disabled = $("#browse-btn").disabled = true;
   try {
+    let file = files[0];
+    if (sample) {
+      sampleStatus.textContent = "Fetching the sample PDF…";
+      const name = "40_hadith_nawawia.pdf";
+      const response = await fetch(`${import.meta.env.BASE_URL}samples/${name}`);
+      if (!response.ok) throw new Error(`Could not fetch the sample PDF (HTTP ${response.status}). Try again.`);
+      file = new File([await response.blob()], name, { type: "application/pdf" });
+      sampleStatus.textContent = "Opening the sample PDF…";
+    }
+    if (file.size > 100 * 1024 * 1024) throw new Error("This file is larger than 100 MB. Split it into smaller documents before processing.");
     const ingestionStarted = performance.now();
     $("#progress-label").textContent = "Loading document…";
-    const source = await loadDocument(file, { onProgress: ({ completed, total }) => announceProgress(`Rendering pages · ${completed} of ${total}`) });
+    const source = await loadDocument(file, { onProgress: ({ completed, total }) => {
+      const message = `Opening PDF · page ${completed} of ${total}`;
+      if (sample) sampleStatus.textContent = message;
+      announceProgress(message);
+    } });
     state.source = source;
     $("#pipeline-panel").hidden = true;
       state.done = false; state.failed = false; state.cancelled = false; state.completedPages = 0; state.events = []; state.activeStage = null;
@@ -546,6 +563,10 @@ async function openFiles(files) {
   } catch (error) {
     notice(error.message || "Could not read this file.", true);
     $("#progress-label").textContent = "Unable to load document";
+  } finally {
+    state.openingDocument = false;
+    $("#sample-btn").disabled = $("#browse-btn").disabled = false;
+    sampleStatus.textContent = "";
   }
 }
 
@@ -692,7 +713,7 @@ function renderPipeline(event) {
 }
 
 async function processDocument() {
-  if (!state.source || state.running || environment.active) return;
+  if (!state.source || state.running || state.openingDocument || environment.active) return;
   hideNotice();
   state.running = true; state.cancelled = false; state.startedAt = performance.now();
   state.done = false; state.failed = false; state.events = []; state.activeStage = null; state.completedPages = 0;
@@ -852,6 +873,7 @@ engine.onEvent = (event) => {
 };
 
 $("#browse-btn").onclick = () => fileInput.click();
+$("#sample-btn").onclick = () => openFiles([], { sample: true });
 $("#replace-doc").onclick = () => fileInput.click();
 $("#viewer-open").onclick = () => fileInput.click();
 $("#new-doc")?.addEventListener("click", () => fileInput.click());

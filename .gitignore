@@ -11,6 +11,7 @@ coverage/
 *.onnx_data
 *.f32
 *.pdf
+!public/samples/40_hadith_nawawia.pdf
 *.docx
 *.png
 *.jpg
