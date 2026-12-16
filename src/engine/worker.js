@@ -4,22 +4,24 @@ import { decodeCtc } from "./decode.js";
 import { logicalFromVisual } from "./bidi.js";
 import { ensureModel } from "./cache.js";
 import { WARAQA_ALPHABET } from "./vocabulary.js";
-import { decodeTableCells, populateTable, prepareTableModel } from "./tables.js";
+import { decodeTableCells, prepareTableModel, tableTokensFromMetadata, populateTable } from "./tables.js";
 import { layoutRegions } from "./layout.js";
 import { lineCrop } from "./crop.js";
 import { dbnetImage, dbnetPolygons, vision, recognitionInput } from "./vision.js";
-import { reconstructUpstream, renderUpstreamBook } from "./upstream.js";
+import { reconstructPage } from "./reconstruction.js";
+import { prepareCoupletInputs, decodeCoupletOutput, validateCoupletInputs } from "./couplets.js";
+import { extractPageAssets } from "./assets.js";
+import { assignBaseLayout, isVerse } from "./rules.js";
 
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.proxy = false;
 ort.env.wasm.simd = true;
 // The ORT loader requests these two assets separately. Use explicit properties
 // (the ORT 1.31 API names are `mjs` and `wasm`, not the filenames).
-const wasmBase = new URL("/", self.location.href);
 ort.env.wasm.wasmBinary = undefined;
 ort.env.wasm.wasmPaths = {
-  mjs: new URL("ort-wasm-simd-threaded.mjs", wasmBase).href,
-  wasm: new URL("ort-wasm-simd-threaded.wasm", wasmBase).href,
+  mjs: new URL("../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs", import.meta.url).href,
+  wasm: new URL("../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm", import.meta.url).href,
 };
 
 let session;
@@ -32,12 +34,13 @@ let layoutSession;
 let coupletSession;
 let sharedAbort;
 let inferenceMs;
+let requestEvents;
 const lifecycle = { loads: {}, sessions: {}, releases: 0 };
 
-async function loadSession(name, model, stage, signal, prepare = (buffer) => buffer, optimization = "all") {
-  post("status", { stage: "model:loading", model: name, modelLabel: model.label });
+async function loadSession(name, model, progressStage, signal, prepare = (buffer) => buffer, optimization = "all") {
+  stage("model:loading", { phase: "initialization", model: name, modelLabel: model.label });
   const start = performance.now();
-  const blob = await ensureModel(model, (progress) => post("progress", { stage, ...progress }), signal);
+  const blob = await ensureModel(model, (progress) => post("progress", { stage: progressStage, ...progress }), signal);
   const acquired = performance.now();
   const data = prepare(await blob.arrayBuffer());
   signal.throwIfAborted();
@@ -77,46 +80,23 @@ async function runModel(name, model, feeds) {
   }
 }
 
-async function upstreamInference(name, descriptor, buffers, signal) {
-  stage(`upstream:${name}:start`);
-  signal.throwIfAborted();
-  const [names, shapes] = JSON.parse(descriptor);
-  const feeds = {};
-  let output;
-  try {
-  if (name === "couplets") {
-      coupletSession ??= await loadSession(name, manifest.documentModels.couplets, "couplet-download", signal);
-    } else if (name === "tables") {
-    tableSession ??= await loadSession(name, manifest.documentModels.tables, "table-download", signal,
-        prepareTableModel, "disabled");
-    } else {
-      throw new Error(`Unsupported upstream inference stage: ${name}`);
-    }
-    for (const [index, key] of names.entries()) {
-      const buffer = buffers[index].getBuffer("f32");
-      try { feeds[key] = new ort.Tensor("float32", buffer.data.slice(), shapes[index]); }
-      finally { buffer.release(); }
-    }
-    output = await runModel(name, name === "couplets" ? coupletSession : tableSession, feeds);
-    stage(`upstream:${name}:complete`);
-    const result = JSON.stringify(Object.values(output).map((tensor) => [tensor.dims, Array.from(tensor.data)]));
-    return result;
-  } finally {
-    for (const tensor of Object.values(feeds)) tensor.dispose();
-    for (const tensor of Object.values(output ?? {})) tensor.dispose();
-  }
-}
-
 function post(type, data = {}) {
   self.postMessage({ type, ...data });
 }
+const boxArea = (box) => Math.max(0, box[2] - box[0]) * Math.max(0, box[3] - box[1]);
+const containsCenter = (outer, inner) => {
+  const x = (inner[0] + inner[2]) / 2, y = (inner[1] + inner[3]) / 2;
+  return outer[0] <= x && x <= outer[2] && outer[1] <= y && y <= outer[3];
+};
 
 let activePageNumber;
 function stageEvent(name, detail = {}) {
-  post("status", {
+  const event = {
     stage: name, phase: detail.phase ?? "engine", at: performance.now(),
     pageNumber: detail.pageNumber ?? activePageNumber, ...detail,
-  });
+  };
+  requestEvents?.push(event);
+  post("status", event);
 }
 
 function stage(name, detail = {}) {
@@ -141,7 +121,7 @@ async function load(version, signal) {
 
 async function ensureLoaded(version, signal) {
   if (session && modelVersion === version) {
-    stage(`model:reused:${version}`, { phase: "initialization", model: version, modelLabel: manifest.recognizers[version].label });
+      stage(`model:reused:${version}`, { phase: "initialization", at: performance.now(), model: version, modelLabel: manifest.recognizers[version].label });
     return;
   }
   if (WARAQA_ALPHABET.length !== 223) throw new Error("Waraqa vocabulary integrity check failed.");
@@ -157,53 +137,136 @@ function fitLine(cv, line) {
   return recognitionInput(cv, gray, width, height);
 }
 
-async function recognizeTable(pageCanvas, region, signal) {
+async function recognizeTable(gray, pageWidth, pageHeight, region, signal) {
   const model = manifest.documentModels.tables;
   if (!tableSession) {
     tableSession = await loadSession("tables", model, "table-download", signal, prepareTableModel, "disabled");
   } else {
-    stage("model:reused:tables", { phase: "initialization", model: "tables", modelLabel: model.label });
+   stage("model:reused:tables", { phase: "initialization", at: performance.now(), model: "tables", modelLabel: model.label });
   }
 
+  stage("tables:preprocess:start", { phase: "preprocess", model: "tables", modelLabel: model.label });
+  const tableStarted = performance.now();
   const [x0, y0, x1, y1] = region.box.map(Math.trunc);
   const left = Math.max(0, x0 - 8), top = Math.max(0, y0 - 8);
-  const width = Math.min(pageCanvas.width, x1 + 8) - left;
-  const height = Math.min(pageCanvas.height, y1 + 8) - top;
+  const width = Math.min(pageWidth, x1 + 8) - left;
+  const height = Math.min(pageHeight, y1 + 8) - top;
   if (width <= 0 || height <= 0) return [];
   const size = 488, side = Math.max(width, height);
-  const w = Math.max(1, Math.floor(width * size / side));
-  const h = Math.max(1, Math.floor(height * size / side));
-  const scaled = new OffscreenCanvas(w, h);
-  const ctx = scaled.getContext("2d");
-  ctx.drawImage(pageCanvas, left, top, width, height, 0, 0, w, h);
-  const pixels = ctx.getImageData(0, 0, w, h).data;
-    const data = new Float32Array(3 * size * size);
-  const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
-  for (let y = 0; y < h; y += 1) {
-    for (let x = 0; x < w; x += 1) {
-      const i = (y * w + x) * 4;
-      const gray = (0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2]) / 255;
-      for (let c = 0; c < 3; c += 1) data[c * size * size + y * size + x] = (gray - mean[c]) / std[c];
-    }
+  const ratio = size / side;
+  const w = Math.max(1, Math.floor(width * ratio));
+  const h = Math.max(1, Math.floor(height * ratio));
+  const pixels = new Uint8Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    const start = (top + y) * pageWidth + left;
+    pixels.set(gray.subarray(start, start + width), y * width);
   }
-    const tensor = new ort.Tensor("float32", data, [1, 3, size, size]);
+  const cv = await vision();
+  const crop = cv.matFromArray(height, width, cv.CV_8UC1, pixels);
+  const scaled = new cv.Mat();
+  const data = new Float32Array(3 * size * size);
+  const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+  try {
+    cv.resize(crop, scaled, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR);
+    const values = scaled.data;
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const value = values[y * w + x] / 255;
+        for (let c = 0; c < 3; c += 1)
+          data[c * size * size + y * size + x] = (value - mean[c]) / std[c];
+      }
+    }
+  } finally {
+    crop.delete();
+    scaled.delete();
+  }
+  const tensor = new ort.Tensor("float32", data, [1, 3, size, size]);
   let outputs;
   try {
-    stage("tables:preprocess:start", { phase: "preprocess" });
-    outputs = await runModel("tables", tableSession, { x: tensor });
-    stage("tables:postprocess:start", { phase: "postprocess" });
-    const locations = outputs["save_infer_model/scale_0.tmp_0"];
-    const probabilities = outputs["save_infer_model/scale_1.tmp_0"];
-    return decodeTableCells(probabilities.data, locations.data, side, left, top);
+    stage("tables:preprocess:complete", { phase: "preprocess", model: "tables", modelLabel: model.label });
+    const inputName = tableSession.inputNames[0];
+    outputs = await runModel("tables", tableSession, { [inputName]: tensor });
+    stage("tables:inference:complete", { phase: "inference", model: "tables", modelLabel: model.label });
+    stage("tables:postprocess:start", { phase: "postprocess", model: "tables", modelLabel: model.label });
+    const tokenList = tableTokensFromMetadata(tableSession.metadata?.customMetadataMap ?? {});
+    const sequenceOutput = Object.values(outputs).find((value) => value.dims.at(-1) === tokenList.length);
+    const locations = Object.values(outputs).find((value) => value.dims.at(-1) === 8);
+    if (!sequenceOutput || !locations) throw new Error("SLANet+ outputs do not match the verified table token metadata.");
+    if (sequenceOutput.dims[0] !== 1 || locations.dims[0] !== 1 ||
+      sequenceOutput.dims[1] !== locations.dims[1] || sequenceOutput.dims[2] !== tokenList.length)
+      throw new Error(`SLANet+ output shape contract mismatch: sequence=${sequenceOutput.dims}, geometry=${locations.dims}, tokens=${tokenList.length}.`);
+    const cells = decodeTableCells(sequenceOutput.data, locations.data, side, left, top, {
+      tokenList,
+      timeSteps: sequenceOutput.dims[1],
+      boxStride: 8,
+    });
+    stage("tables:postprocess:complete", { phase: "postprocess", at: performance.now(), cellCount: cells.length, elapsedMs: performance.now() - tableStarted });
+    return cells;
   } finally {
     tensor.dispose();
     Object.values(outputs ?? {}).forEach((value) => value.dispose?.());
   }
 }
 
+async function recognizeCouplets(lines, regions, width, height, signal) {
+  if (!lines.length) return [];
+  if (!coupletSession) {
+    coupletSession = await loadSession("couplets", manifest.documentModels.couplets, "couplet-download", signal);
+  } else {
+    stage("model:reused:couplets", { phase: "initialization", at: performance.now(), model: "couplets", modelLabel: manifest.documentModels.couplets.label });
+  }
+  const boxes = lines.map((line) => line.box);
+  const hints = Object.fromEntries(boxes.map((box, index) => {
+    const hit = regions.filter((region) => containsCenter(region.box, box) &&
+      !(["picture", "table"].includes(region.label) && region.score < 0.5))
+      .sort((a, b) => boxArea(a.box) - boxArea(b.box))[0];
+    return [index, ({ text: "body", list_item: "body", formula: "body", section_header: "heading",
+      title: "heading", page_header: "header", page_footer: "pagenum", footnote: "footnote",
+      caption: "caption", table: "table", picture: "figure_text", code: "code",
+      matn: "matn", sharh: "sharh", marginalia: "marginalia" })[hit?.label] ?? (hit ? "other" : "body")];
+  }));
+  const figures = regions.filter((region) => ["picture", "table", "formula", "ornament"].includes(region.label) &&
+    region.score >= 0.5).map((region) => region.box);
+  const base = assignBaseLayout(boxes, lines.map((line) => line.text ?? ""), width, height, hints, figures);
+  const prepared = prepareCoupletInputs(lines, { width, height }, {
+    width, height, regions,
+    layout: { order: base.order, roles: base.roles, starts: base.starts, pairs: base.pairs },
+  });
+  validateCoupletInputs(prepared.feeds);
+  const feeds = {
+    lines: new ort.Tensor("float32", prepared.feeds.lines.data,
+      prepared.feeds.lines.dims),
+    pairwise: new ort.Tensor("float32", prepared.feeds.pairwise.data,
+      prepared.feeds.pairwise.dims),
+  };
+  let outputs;
+  try {
+    stage("couplets:preprocess:complete", { phase: "preprocess", model: "couplets", lineCount: lines.length,
+      inputShape: prepared.feeds.lines.dims, pairwiseShape: prepared.feeds.pairwise.dims });
+    outputs = await runModel("couplets", coupletSession, feeds);
+    stage("couplets:postprocess:start", { phase: "postprocess", model: "couplets",
+      outputShapes: Object.fromEntries(Object.entries(outputs).map(([name, tensor]) => [name, tensor.dims])) });
+    const output = outputs.pairs ?? outputs[Object.keys(outputs)[0]];
+    const pairs = decodeCoupletOutput({ scores: output }, prepared.lineMap);
+    const entries = new Set(base.entries.flat());
+    const valid = pairs.filter(([a, b]) => !entries.has(a) && !entries.has(b) &&
+      !["code", "table", "figure_text", "pagenum", "marginalia"].includes(base.roles[a]) &&
+      !["code", "table", "figure_text", "pagenum", "marginalia"].includes(base.roles[b]) &&
+      [a, b].every((i) => [...(lines[i]?.text ?? "").matchAll(/[ء-يپچژکگیۀٱ]/gu)].length >= 2));
+    if (valid.length < 3 || !isVerse(valid, lines.map((line) => line.text ?? ""))) return [];
+    return valid.map(([a, b]) => [a, b].sort((i, j) => lines[j].box[2] - lines[i].box[2]));
+  } finally {
+    Object.values(feeds).forEach((tensor) => tensor.dispose());
+    Object.values(outputs ?? {}).forEach((tensor) => tensor.dispose?.());
+  }
+}
+
 async function recognize(lines, signal, inspect = false) {
   stage("reader:preprocess:start", { phase: "preprocess", lineCount: lines.length });
-  if (!lines.length) return [];
+  if (!lines.length) {
+    stage("reader:postprocess:complete", { phase: "postprocess", at: performance.now(), lineCount: 0 });
+    return [];
+  }
   const cv = await vision();
   const order = lines.map((line, index) => ({ index, width: Math.min(2048, line.width * 64 / line.height) }))
     .sort((a, b) => a.width - b.width);
@@ -218,12 +281,11 @@ async function recognize(lines, signal, inspect = false) {
     batch.forEach(({ index }, i) => { results[index] = recognized[i]; });
     start = end;
   }
-  stage("reader:postprocess:complete", { phase: "postprocess", lineCount: results.length });
   return results;
 }
 
 async function recognizeBatch(fitted, signal, inspect) {
-  stage(`reader:preprocess:batch:${fitted.length}`, { phase: "preprocess", lineCount: fitted.length });
+  stage(`reader:preprocess:batch:${fitted.length}`, { phase: "preprocess", lineCount: fitted.length, batchPhase: "start" });
   const paddedWidth = Math.ceil((Math.max(...fitted.map((line) => line.width)) + 16) / 4) * 4;
   const height = 64;
   const input = new Float32Array(fitted.length * height * paddedWidth);
@@ -246,8 +308,10 @@ async function recognizeBatch(fitted, signal, inspect) {
     throw new DOMException("Recognition cancelled.", "AbortError");
   }
   try {
+    stage(`reader:inference:start:${fitted.length}`, { phase: "inference", model: modelVersion, modelLabel: manifest.recognizers[modelVersion].label, lineCount: fitted.length, inputShape: imageTensor.dims });
     const output = await runModel("reader", session, feeds);
     stage(`reader:batch:complete:${fitted.length}`);
+    stage(`reader:postprocess:start:${fitted.length}`, { phase: "postprocess", lineCount: fitted.length });
     const logits = output.logprobs;
     const lengths = output.lengths.data;
     const classCount = logits.dims.at(-1);
@@ -280,6 +344,7 @@ async function recognizeBatch(fitted, signal, inspect) {
       }
       results.push(result);
     }
+    stage("reader:postprocess:complete", { phase: "postprocess", at: performance.now(), lineCount: fitted.length });
     logits.dispose();
     output.lengths.dispose();
     return results;
@@ -295,7 +360,7 @@ async function recognizeDocumentPage(page, signal, inspect, pageNumber) {
   const started = performance.now();
   const bitmap = page;
   const maxSourceSide = Math.max(bitmap.width, bitmap.height);
-  stage(`bitmap:${bitmap.width}x${bitmap.height}`);
+  stage(`bitmap:${bitmap.width}x${bitmap.height}`, { phase: "preprocess" });
   const width = bitmap.width;
   const height = bitmap.height;
   stage(`raster:${width}x${height}`, { phase: "preprocess", width, height });
@@ -314,14 +379,14 @@ async function recognizeDocumentPage(page, signal, inspect, pageNumber) {
   const detected = await detectLines(gray, width, height, signal, inspect);
   const detectionReady = performance.now();
   const boxes = detected.boxes;
-  stage(`lines:detected:${boxes.length}`, { phase: "postprocess", lineCount: boxes.length, detections: detected.detections });
+  stage(`lines:detected:${boxes.length}`, { phase: "postprocess", at: detectionReady, lineCount: boxes.length, detections: detected.detections });
   const lines = boxes.map((box) => {
     const crop = lineCrop(gray, width, height, box, boxes);
     return crop.width ? crop : { width: 1, height: 1, data: Uint8Array.of(255) };
   });
   const cropsReady = performance.now();
+  stage("recognition:preprocess:complete", { phase: "preprocess", at: cropsReady, lineCount: lines.length });
   const recognition = await recognize(lines, signal, inspect);
-  stage(`lines:recognized:${recognition.length}`, { phase: "postprocess", lineCount: recognition.length });
   recognition.forEach((line, index) => {
     const detection = detected.detections?.[index];
     if (detection) {
@@ -344,37 +409,57 @@ async function recognizeDocumentPage(page, signal, inspect, pageNumber) {
       recognition[index].cropImage = await image.convertToBlob();
     }
   }
+  const readerDone = performance.now();
+  stage("reader:postprocess:complete", { phase: "postprocess", at: readerDone, lineCount: recognition.length });
   const recognitionReady = performance.now();
+  stage(`lines:recognized:${recognition.length}`, { phase: "postprocess", at: recognitionReady, lineCount: recognition.length });
   const layout = await detectLayout(canvas, width, height, signal);
-  stage(`layout:regions:${layout.length}`, { phase: "postprocess", regionCount: layout.length, regions: layout });
   const layoutReady = performance.now();
-  const upstream = await reconstructUpstream(new URL("upstream/", wasmBase), {
-    name: `page-${pageNumber}`, width, height, boxes, regions: layout,
-    visuals: recognition.map((line) => line.visual),
-    texts: recognition.map((line) => line.text),
-  }, gray, (name, descriptor, ...buffers) => upstreamInference(name, descriptor, buffers, signal));
-  stage(`reconstruction:lines:${upstream.page.lines.length}`, { phase: "reconstruction", lineCount: upstream.page.lines.length });
-  stage("reconstruction:complete", { phase: "reconstruction" });
-  const ordered = upstream.page.order.map((index, order) => ({
-    ...recognition[index], ...upstream.page.lines[index], order,
+  stage(`layout:regions:${layout.length}`, { phase: "postprocess", at: layoutReady, regionCount: layout.length, regions: layout });
+  stage("reconstruction:start", { phase: "reconstruction", at: layoutReady, lineCount: recognition.length, regionCount: layout.length });
+  const regions = Array.isArray(layout) ? layout : [];
+  const linesWithBoxes = recognition.map((line, index) => ({ ...line, box: boxes[index] }));
+  const reconstructionStarted = performance.now();
+  const structurePairs = await recognizeCouplets(linesWithBoxes, regions, width, height, signal);
+  const tableGeometry = [];
+  for (const region of regions.filter((item) => item.label === "table" && item.score >= 0.5)) {
+    signal.throwIfAborted();
+    const cells = await recognizeTable(gray, width, height, region, signal);
+    const inside = linesWithBoxes.filter((line) => {
+      const [x0, y0, x1, y1] = region.box;
+      const cx = (line.box[0] + line.box[2]) / 2, cy = (line.box[1] + line.box[3]) / 2;
+      return x0 <= cx && cx <= x1 && y0 <= cy && cy <= y1;
+    });
+    const populated = populateTable(cells, inside);
+    tableGeometry.push({ box: region.box, geometry: cells, cells: populated.cells, rows: populated.rows, spans: populated.spans });
+  }
+  const pageRecord = reconstructPage({
+    name: `page-${pageNumber}`, width, height,
+    detections: detected.detections ?? boxes.map((box) => ({ box })),
+    lines: linesWithBoxes, regions, tables: tableGeometry, coupletPairs: structurePairs, gray,
+    pairValidation: false, source: { kind: "image", page: pageNumber }, rotation: 0,
+  });
+  stage(`reconstruction:lines:${pageRecord.lines.length}`, { phase: "reconstruction", lineCount: pageRecord.lines.length });
+  const ordered = pageRecord.order.map((index, order) => ({
+    ...recognition[index], ...pageRecord.lines[index], order,
   }));
+  const tables = pageRecord.assets.filter((asset) => asset.label === "table").map((asset) => ({
+    box: asset.box, rows: asset.cells, spans: asset.spans,
+    cells: tableGeometry.find((table) => table.box.every((coordinate, i) => Math.abs(coordinate - asset.box[i]) < 1))?.geometry ?? [],
+  }));
+  const imageAssets = await extractPageAssets({ pixels: canvas, width, height, assets: pageRecord.assets });
   const orderReady = performance.now();
-  const tables = upstream.page.assets.filter((asset) => asset.label === "table")
-    .map(({ box, cells, spans }) => ({
-      box, rows: cells, spans,
-      cells: upstream.tableGeometry.find((table) => table.box.every((coordinate, i) => coordinate === box[i]))?.cells ?? [],
-    }));
-  const assetBlobs = Object.fromEntries(Object.entries(upstream.assetCrops ?? {}).map(([name, data]) =>
-    [name, `data:image/png;base64,${data}`]));
+  stage("reconstruction:complete", { phase: "reconstruction", at: orderReady });
   const finished = performance.now();
+  const renderPage = { ...pageRecord, lines: pageRecord.lines ?? [], order: pageRecord.order ?? [], imageAssets };
   return { lines: ordered, tables, layout, rejected: detected.rejected,
-    reconstruction: { page: upstream.page, markdown: upstream.markdown, tableGeometry: upstream.tableGeometry, assets: assetBlobs },
+    reconstruction: { page: renderPage, markdown: "", tableGeometry, assets: imageAssets, imageAssets },
     metrics: {
     detector: detected.detector, layout: "Waraqa RT-DETRv2", elapsedMs: finished - started, inferenceMs,
     stageMs: {
       rasterToGray: grayReady - started, detection: detectionReady - grayReady,
       crops: cropsReady - detectionReady, recognition: recognitionReady - cropsReady,
-      layout: layoutReady - recognitionReady, reconstruction: orderReady - layoutReady,
+      layout: layoutReady - recognitionReady, reconstruction: orderReady - reconstructionStarted,
     },
   } };
 }
@@ -388,73 +473,37 @@ async function detectLines(gray, width, height, signal, inspect) {
     if (!detectorSession) {
       detectorSession = await loadSession("lines", detector, "detector-download", signal);
     } else {
-      stageEvent("model:reused:lines", { model: "lines", modelLabel: detector.label });
+      stage("model:reused:lines", { phase: "initialization", at: performance.now(), model: "lines", modelLabel: detector.label });
     }
     const cv = await vision();
     const prepared = dbnetImage(cv, gray, width, height);
     stage("dbnet:inference:start", { phase: "inference", model: "lines", modelLabel: detector.label, inputShape: prepared.shape });
     tensor = new ort.Tensor("float32", prepared.data, prepared.shape);
     output = await runModel("lines", detectorSession, { x: tensor });
-    stage("dbnet:complete");
+    stage("dbnet:inference:complete", { phase: "inference", model: "lines", modelLabel: detector.label });
+    const postprocessStart = performance.now();
     const map = output[Object.keys(output)[0]];
     const mapH = map.dims.at(-2), mapW = map.dims.at(-1);
     const score = map.data;
     const rejected = inspect ? [] : undefined;
     const detections = dbnetPolygons(cv, score, mapW, mapH, prepared, rejected);
-    stage("dbnet:postprocess:complete", { phase: "postprocess", detectionCount: detections.length });
+    stage("dbnet:postprocess:complete", { phase: "postprocess", at: performance.now(), elapsedMs: performance.now() - postprocessStart, detectionCount: detections.length });
     return { boxes: detections.map(({ box }) => box), detections, rejected, detector: "Waraqa DBNet" };
   } catch (error) {
     signal.throwIfAborted();
-    post("warning", { message: `Waraqa line detector unavailable; using projection segmentation: ${error.message}` });
-    return { boxes: projectionBands(gray, width, height), layout: [], tables: [], detector: "Projection fallback", layoutMethod: "heuristic" };
+    stage("dbnet:failed", { phase: "error", reason: error.message });
+    throw new Error(`Waraqa DBNet line detection failed: ${error.message}`, { cause: error });
   } finally {
     tensor?.dispose();
     Object.values(output ?? {}).forEach((tensor) => tensor.dispose?.());
   }
 }
 
-function projectionBands(gray, width, height) {
-  const rows = [];
-  for (let y = 0; y < height; y += 1) {
-    let count = 0;
-    for (let x = 0; x < width; x += 1) if (gray[y * width + x] < 190) count += 1;
-    rows.push(count > Math.max(1, width * .002));
-  }
-  const bands = [];
-  let start = -1;
-  for (let y = 0; y <= height; y += 1) {
-    if (y < height && rows[y] && start < 0) start = y;
-    if ((y === height || !rows[y]) && start >= 0) {
-      if (y - start > 3) bands.push([0, start, width, y]);
-      start = -1;
-    }
-  }
-  const merged = [];
-  for (const box of bands) {
-    const previous = merged.at(-1);
-    if (previous && box[1] - previous[3] < 15) previous[3] = box[3];
-    else merged.push(box);
-  }
-  return merged.length ? merged.map((box) => refineProjectionBox(gray, width, box)) : [[0, 0, width, height]];
-}
-
-function refineProjectionBox(gray, width, box) {
-  const row = new Uint32Array(width);
-  const [x0, y0, x1, y1] = box;
-  for (let y = y0; y < y1; y += 1) {
-    for (let x = x0; x < x1; x += 1) if (gray[y * width + x] < 190) row[x] += 1;
-  }
-  let left = x0, right = x1 - 1;
-  while (left < right && row[left] < 1) left += 1;
-  while (right > left && row[right] < 1) right -= 1;
-  return [left, y0, right + 1, y1];
-}
-
 async function detectLayout(source, width, height, signal) {
   stage("layout:preprocess:start", { phase: "preprocess", model: "layout", modelLabel: manifest.documentModels.layout.label });
   const model = manifest.documentModels.layout;
   if (!layoutSession) layoutSession = await loadSession("layout", model, "layout-download", signal);
-  else stage("model:reused:layout", { phase: "initialization", model: "layout", modelLabel: model.label });
+  else stage("model:reused:layout", { phase: "initialization", at: performance.now(), model: "layout", modelLabel: model.label });
   let inputTensor;
   let outputs;
   let logits;
@@ -462,14 +511,8 @@ async function detectLayout(source, width, height, signal) {
   let tensor;
   try {
     const size = 640, resized = new OffscreenCanvas(size, size), ctx = resized.getContext("2d");
-    ctx.fillStyle = "white";
-    ctx.fillRect(0, 0, size, size);
-    const scale = Math.min(size / width, size / height);
-    const fittedWidth = Math.max(1, Math.round(width * scale));
-    const fittedHeight = Math.max(1, Math.round(height * scale));
-    const padX = Math.floor((size - fittedWidth) / 2);
-    const padY = Math.floor((size - fittedHeight) / 2);
-    ctx.drawImage(source, 0, 0, width, height, padX, padY, fittedWidth, fittedHeight);
+    // Upstream RT-DETR resizes the entire page to a square without padding.
+    ctx.drawImage(source, 0, 0, width, height, 0, 0, size, size);
     const px = ctx.getImageData(0, 0, size, size).data;
     tensor = new Float32Array(3 * size * size);
     for (let p = 0; p < size * size; p += 1) for (let c = 0; c < 3; c += 1) tensor[c * size * size + p] = px[p * 4 + c] / 255;
@@ -477,6 +520,7 @@ async function detectLayout(source, width, height, signal) {
     stage("layout:inference:start", { phase: "inference", model: "layout", modelLabel: model.label, inputShape: inputTensor.dims });
     outputs = await runModel("layout", layoutSession, { image: inputTensor });
     stage("layout:postprocess:start", { phase: "postprocess", model: "layout" });
+    const postprocessStart = performance.now();
     const labels = ["caption","footnote","formula","list_item","page_footer","page_header","picture","section_header","table","text","title","document_index","code","checkbox_selected","checkbox_unselected","form","key_value_region","matn","sharh","marginalia"];
     logits = new Float32Array(outputs.logits.data);
     boxes = new Float32Array(outputs.boxes.data);
@@ -485,8 +529,8 @@ async function detectLayout(source, width, height, signal) {
     tensor = undefined;
     Object.values(outputs ?? {}).forEach((value) => value.dispose?.());
     outputs = undefined;
-    const regions = layoutRegions(logits, boxes, labels, fittedWidth, fittedHeight, padX, padY, scale);
-    stage("layout:complete", { phase: "postprocess", regionCount: regions.length });
+    const regions = layoutRegions(logits, boxes, labels, width, height);
+    stage("layout:regions:complete", { phase: "postprocess", at: performance.now(), elapsedMs: performance.now() - postprocessStart, regionCount: regions.length });
     logits = undefined;
     boxes = undefined;
     return regions;
@@ -521,15 +565,12 @@ self.onmessage = async ({ data }) => {
   }
   if (data.type === "cancel") { cancelled = true; sharedAbort?.abort(); return; }
   if (data.type === "renderBook") {
-    let pending;
     try {
-      pending = renderUpstreamBook(new URL("upstream/", wasmBase), data.pages);
-      const results = await pending;
-      post("result", { results, requestType: data.type });
+      const { renderBook } = await import("./book.js");
+      const rendered = renderBook(data.pages);
+      post("result", { results: rendered.markdown, html: rendered.html, requestType: data.type });
     } catch (error) {
       post("error", { message: error.message, requestType: data.type });
-    } finally {
-      pending?.destroy?.();
     }
     return;
   }
@@ -539,33 +580,37 @@ self.onmessage = async ({ data }) => {
   const controller = new AbortController();
   sharedAbort = controller;
   inferenceMs = {};
+  requestEvents = [];
   try {
-    post("status", { stage: "loading-model" });
+    stage("loading-model", { phase: "initialization", model: data.version, modelLabel: manifest.recognizers[data.version]?.label });
     const started = performance.now();
     await ensureLoaded(data.version, controller.signal);
     const readerReady = performance.now();
-    post("status", { stage: "recognizing" });
+    stage("recognizing", { phase: "inference", model: data.version, modelLabel: manifest.recognizers[data.version]?.label });
     const results = data.type === "recognizePage"
       ? await recognizeDocumentPage(data.page, controller.signal, data.inspect, data.pageNumber)
       : await recognize(data.lines, controller.signal);
     controller.signal.throwIfAborted();
+    stage(`message:${data.type}:complete`, { phase: "complete", pageNumber: data.pageNumber });
     if (data.type === "recognizePage") {
       Object.assign(results.metrics, {
         workerMs: performance.now() - started,
         readerReadyMs: readerReady - started,
         lifecycle,
+        stageEvents: requestEvents,
         runtime: { threads: ort.env.wasm.numThreads, isolated: self.crossOriginIsolated,
           sharedArrayBuffer: typeof SharedArrayBuffer !== "undefined", wasm: ort.env.wasm.wasmPaths.wasm },
       });
     }
     post("result", { results, version: modelVersion, requestType: data.type });
-    stage(`message:${data.type}:complete`, { phase: "complete", pageNumber: data.pageNumber });
   } catch (error) {
+    stage("request:failed", { phase: "error", error: error?.message ?? String(error), pageNumber: data.pageNumber });
     post("error", { message: error?.message ?? String(error), name: error?.name ?? "Error", requestType: data.type });
   } finally {
     if (sharedAbort === controller) {
       sharedAbort = undefined;
       inferenceMs = undefined;
+      requestEvents = undefined;
     }
   }
 };

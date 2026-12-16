@@ -13,3 +13,25 @@ test("line crop matches Waraqa 0.1.2 with an overlapping upper neighbor", () => 
     ...gray.slice(40, 110),
   ]));
 });
+
+test("line crop pads the complete training margin with the crop's 90th percentile", () => {
+  const gray = new Uint8Array(20 * 30).fill(240);
+  const box = [8, 8, 22, 12];
+  for (let y = 7; y < 13; y += 1) {
+    for (let x = 7; x < 23; x += 1) gray[y * 30 + x] = 20;
+  }
+  const crop = lineCrop(gray, 30, 20, box, [box]);
+  assert.deepEqual([crop.width, crop.height], [16, 6]);
+  assert.equal(crop.data[0], 20);
+});
+
+test("line crop separates neighbors by center-y rather than edge sums", () => {
+  const gray = new Uint8Array(30 * 12).fill(255);
+  const box = [2, 10, 10, 14];
+  const upper = [2, 0, 10, 5];
+  const lower = [2, 18, 10, 23];
+  const crop = lineCrop(gray, 12, 30, box, [box, upper, lower]);
+  // Waraqa's two center-selected limits leave the line's un-clipped 8% margins.
+  assert.deepEqual([crop.width, crop.height], [10, 6]);
+});
+

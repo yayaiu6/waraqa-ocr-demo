@@ -25,6 +25,7 @@ export class OcrEngine {
       } else if (data.type === "error") {
         const key = data.requestType ?? "recognize";
         const pending = this.#pending.get(key);
+        this.onEvent?.({ type: "error", stage: "request:failed", phase: "error", at: performance.now(), message: data.message, name: data.name });
         pending?.reject(Object.assign(new Error(data.message), { name: data.name }));
         this.#pending.delete(key);
       } else if (data.type === "status" || data.type === "progress" || data.type === "warning" || data.type === "ready") {
@@ -50,9 +51,7 @@ export class OcrEngine {
   }
 
   renderBook(pages) {
-    const transfer = pages.flatMap(({ pixels }) =>
-      pixels?.buffer instanceof ArrayBuffer ? [pixels.buffer] : []);
-    return this.#request("renderBook", { pages }, transfer);
+    return this.#request("renderBook", { pages });
   }
 
   #request(requestType, data, transfer = data.page ? [data.page] : []) {

@@ -1,4 +1,24 @@
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/bmp", "image/gif", "image/avif", "image/tiff"]);
+
+// PDF.js requests decoder binaries by filename; Vite serves hashed asset URLs.
+const pdfDecoders = () => import.meta.glob("../../node_modules/pdfjs-dist/wasm/*.wasm", {
+  query: "?url",
+  import: "default",
+});
+
+class PdfBinaryDataFactory {
+  decoders = pdfDecoders();
+
+  async fetch({ kind, filename }) {
+    const asset = kind === "wasmUrl" && /^[\w.-]+\.wasm$/.test(filename)
+      ? this.decoders[`../../node_modules/pdfjs-dist/wasm/${filename}`]
+      : undefined;
+    if (!asset) throw new Error(`PDF.js asset unavailable: ${filename}`);
+    const response = await fetch(await asset());
+    if (!response.ok) throw new Error(`Could not load PDF decoder ${filename} (${response.status}).`);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+}
 function sniff(bytes, declaredType) {
   const prefix = new TextDecoder().decode(bytes);
   if (prefix.includes("%PDF-")) return "application/pdf";
@@ -29,7 +49,10 @@ export async function loadDocument(file, options = {}) {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/legacy/build/pdf.worker.min.mjs", import.meta.url).toString();
   const data = new Uint8Array(await file.arrayBuffer());
-  const pdf = await pdfjs.getDocument({ data, isEvalSupported: false, useSystemFonts: false }).promise;
+  const pdf = await pdfjs.getDocument({
+    data, isEvalSupported: false, useSystemFonts: false,
+    useWorkerFetch: false, BinaryDataFactory: PdfBinaryDataFactory,
+  }).promise;
   const range = parsePageRange(options.pageRange, pdf.numPages);
   const pages = [];
   let hasText = false;

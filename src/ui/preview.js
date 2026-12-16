@@ -1,13 +1,9 @@
 import createDOMPurify from "dompurify";
+import MarkdownIt from "markdown-it";
+const markdownRenderer = new MarkdownIt({ html: false });
 
 function purifier() {
   return typeof window === "undefined" ? null : createDOMPurify(window);
-}
-
-function escapeHtml(text) {
-  return text.replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[char]);
 }
 
 export function renderPreview(markdown) {
@@ -15,13 +11,16 @@ export function renderPreview(markdown) {
   const cleanSource = purified
     ? purified.sanitize(markdown, { ALLOWED_TAGS: [], ALLOWED_ATTR: [] })
     : markdown.replace(/<[^>]*>/g, "").replace(/javascript:/gi, "");
-  const html = escapeHtml(cleanSource)
-    .replace(/^### (.*)$/gm, "<h3>$1</h3>")
-    .replace(/^## (.*)$/gm, "<h2>$1</h2>")
-    .replace(/^# (.*)$/gm, "<h1>$1</h1>")
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/\n\n/g, "</p><p>")
-    .replace(/\n/g, "<br>");
-  const candidate = `<p>${html}</p>`;
+  const candidate = markdownRenderer.render(cleanSource);
   return purified ? purified.sanitize(candidate, { USE_PROFILES: { html: true } }) : candidate;
+}
+
+export function sanitizeBookHtml(html) {
+  const purified = purifier();
+  return purified ? purified.sanitize(html, {
+    ALLOWED_TAGS: ["p", "h1", "h2", "h3", "h4", "h5", "h6", "figure", "img", "figcaption", "table",
+      "thead", "tbody", "tr", "td", "th", "blockquote", "aside", "pre", "div", "span", "hr", "strong", "em"],
+    ALLOWED_ATTR: ["src", "alt", "class", "rowspan", "colspan"],
+    ALLOW_DATA_ATTR: false,
+  }) : "";
 }

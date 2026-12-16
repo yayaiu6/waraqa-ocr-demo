@@ -83,8 +83,8 @@ export async function renderUpstreamBook(base, pages) {
   for (const page of pages) {
     const json = { ...page };
     delete json.pixels;
-    const assets = json.assets ?? {};
-    delete json.assets;
+    const assets = json.imageAssets ?? {};
+    delete json.imageAssets;
     resolved.push({ page: json, assets });
   }
   const pending = render(JSON.stringify(resolved.map(({ page }) => page)),

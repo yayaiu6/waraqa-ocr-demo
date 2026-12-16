@@ -3,11 +3,17 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { decodeCtc } from "../src/engine/decode.js";
 import { toMarkdown, toPlainText } from "../src/engine/document.js";
-import { renderPreview } from "../src/ui/preview.js";
+import { renderPreview, sanitizeBookHtml } from "../src/ui/preview.js";
 import { logicalFromVisual } from "../src/engine/bidi.js";
 import manifest from "../src/engine/models.json" with { type: "json" };
 import { decodeTableCells, populateTable } from "../src/engine/tables.js";
 import { layoutRegions } from "../src/engine/layout.js";
+
+test("Markdown preview renders real table headers and cells", () => {
+  const html = renderPreview("| المدينة | Sales |\n| --- | --- |\n| القاهرة | 125 |");
+  assert.match(html, /<thead>[\s\S]*<th>المدينة<\/th>/);
+  assert.match(html, /<tbody>[\s\S]*<td>125<\/td>/);
+});
 
 test("CTC decoder collapses repeats, keeps repeats separated by blank, and ignores blank", () => {
   const result = decodeCtc(
@@ -48,13 +54,33 @@ test("benchmark opens the inspector before waiting for captured images", async (
     benchmark.indexOf('locator("#inspect-images img").first().waitFor'));
 });
 
-test("upstream book rendering receives pages together and restores cropped assets", async () => {
-  const bridge = await readFile(new URL("../public/upstream/bridge.py", import.meta.url), "utf8");
-  const runtime = await readFile(new URL("../src/engine/upstream.js", import.meta.url), "utf8");
-  assert.match(bridge, /Page\.from_dict\(page\) for page in json\.loads\(payload\)/);
-  assert.match(runtime, /render\(JSON\.stringify\(resolved\.map\(\(\{ page \}\) => page\)\)/);
-  assert.match(runtime, /pageAssets/);
-  assert.doesNotMatch(runtime, /Promise\.all\(pages\.map\(async/);
+test("worker probe confirms routed fixture decoding and starts OCR after worker readiness", async () => {
+  const probe = await readFile(new URL("../scripts/worker_probe.mjs", import.meta.url), "utf8");
+  assert.match(probe, /localModels\.set\(model\.url, `models_\$\{basename\(model\.url\)\}`\)/);
+  assert.match(probe, /localModels\.set\(model\.url, `book_\$\{basename\(model\.url\)\}`\)/);
+  assert.match(probe, /const localFilename = localModels\.get\(requestUrl\.href\)/);
+  assert.ok(probe.indexOf("const localFilename = localModels.get") < probe.indexOf("if (requestUrl.pathname === imagePath)"));
+  assert.match(probe, /type: "model-served", model: requestUrl\.href, localFilename, bytes: body\.byteLength/);
+  assert.match(probe, /type: "requestfailed", url: request\.url\(\), failure: request\.failure\(\)\?\.errorText/);
+  assert.match(probe, /workerOutcome = "page-unavailable"/);
+  assert.doesNotMatch(probe, /probe === "layout"/);
+  assert.match(probe, /const decodedInput = await page\.evaluate/);
+  assert.match(probe, /const imageBitmap = await createImageBitmap\(await imageResponse\.blob\(\)\)/);
+  assert.match(probe, /data\.type === "result" \|\| data\.type === "error"\) resolveDone/);
+  assert.match(probe, /window\.__probeDone/);
+  assert.match(probe, /worker\.postMessage\(\{ type: "ping", threads: 1 \}\);[\s\S]*?await ready;[\s\S]*?createImageBitmap/);
+});
+
+test("native book renderer receives page records with extracted image assets", async () => {
+  const main = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
+  const worker = await readFile(new URL("../src/engine/worker.js", import.meta.url), "utf8");
+  const book = await readFile(new URL("../src/engine/book.js", import.meta.url), "utf8");
+  assert.match(main, /imageAssets: page\.reconstruction\.imageAssets/);
+  assert.match(worker, /await import\("\.\/book\.js"\)/);
+  assert.match(worker, /const rendered = renderBook\(data\.pages\)/);
+  assert.match(worker, /imageAssets,/);
+  assert.match(book, /export function renderBook\(pages\)/);
+  assert.match(book, /assets\/\$\{escapeHtml\(asset\.file\)\}/);
 });
 
 test("native source bridge preserves separate pages while rendering the official Markdown blocks", async () => {
@@ -107,6 +133,23 @@ test("SLANet quadrilaterals and tokens populate right-to-left table columns", ()
   ]).rows, [["يمين", "يسار"]]);
 });
 
+test("SLANet token metadata retains tag-boundary tokens for greedy cell decoding", async () => {
+  const { tableTokensFromMetadata, decodeTableCells } = await import("../src/engine/tables.js");
+  const tokenList = tableTokensFromMetadata({ character: "<tr>\n</tr>\n<td\n>\n</td>\n<eos>" });
+  assert.deepEqual(tokenList, ["sos", "<tr>", "</tr>", "<td", ">", "</td>", "<eos>", "<td></td>", "eos"]);
+  const modelTokens = tableTokensFromMetadata({ character: "<thead>\n</thead>\n<tbody>\n</tbody>\n<tr>\n</tr>\n<td\n>\n</td>\n colspan=\"2\"\n rowspan=\"2\"\n<td></td>" });
+  assert.deepEqual(modelTokens.slice(7, 12), ["<td", ">", "</td>", " colspan=\"2\"", " rowspan=\"2\""]);
+  const sequence = [0, 1, 3, 4, 1, 2];
+  const logits = new Float32Array(sequence.length * tokenList.length);
+  sequence.forEach((token, step) => { logits[step * tokenList.length + token] = 1; });
+  const geometry = new Float32Array(sequence.length * 8);
+  geometry.set([0, 0, 0.5, 0, 0.5, 0.5, 0, 0.5], 16);
+  const cells = decodeTableCells(logits, geometry, 100, 0, 0, {
+    tokenList, scale: 100, timeSteps: sequence.length,
+  });
+  assert.deepEqual(cells, [{ row: 0, column: 0, rowspan: 1, colspan: 1, box: [0, 0, 50, 50] }]);
+});
+
 test("RT-DETR ranks all query/class scores and preserves out-of-page geometry", () => {
   const regions = layoutRegions(
     Float32Array.of(4, 3, 2, 1), Float32Array.of(0, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 1),
@@ -138,6 +181,13 @@ test("Markdown export preserves recognized table cell content and valid columns"
   ].join("\n"));
 });
 
+test("production couplet inference passes the already-batched dimensions unchanged", async () => {
+  const worker = await readFile(new URL("../src/engine/worker.js", import.meta.url), "utf8");
+  for (const name of ["lines", "pairwise"]) {
+    assert.match(worker, new RegExp(`new ort\\.Tensor\\("float32", prepared\\.feeds\\.${name}\\.data,\\s*prepared\\.feeds\\.${name}\\.dims\\)`));
+  }
+});
+
 test("full pipeline model manifest retains the recognizer, detector, layout and table models", () => {
   assert.deepEqual(Object.keys(manifest.recognizers).sort(), ["v1", "v1-int8"]);
   assert.deepEqual(Object.keys(manifest.documentModels).sort(), ["couplets", "layout", "lines", "tables"]);
@@ -152,4 +202,9 @@ test("markdown preview strips executable markup and scripts", () => {
   assert.equal(html.includes("<script"), false);
   assert.equal(html.includes("javascript:"), false);
   assert.match(html, /عنوان/);
+});
+
+test("native HTML book preview is sanitized through the configured allowlist", () => {
+  assert.equal(sanitizeBookHtml('<img src="assets/a.png" onerror="alert(1)"><script>alert(1)</script>'),
+    "");
 });

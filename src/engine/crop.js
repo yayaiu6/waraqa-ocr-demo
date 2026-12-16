@@ -7,12 +7,16 @@ function round(value) {
 export function lineCrop(gray, width, height, box, neighbors) {
   const [x0, y0, x1, y1] = box;
   const h = Math.max(4, y1 - y0);
+  const centerY = (y0 + y1) / 2;
   let top = 0;
   let bottom = height;
-  for (const [a, b, c, d] of neighbors) {
+  for (const [neighborIndex, neighbor] of neighbors.entries()) {
+    if (neighbor === box) continue;
+    const [a, b, c, d] = neighbor;
     if (Math.min(x1, c) <= Math.max(x0, a)) continue;
-    if (b + d < y0 + y1) top = Math.max(top, Math.min((d + y0) / 2, y0 + 0.12 * h));
-    if (b + d > y0 + y1) bottom = Math.min(bottom, Math.max((y1 + b) / 2, y1 - 0.12 * h));
+    const neighborCenterY = (b + d) / 2;
+    if (neighborCenterY < centerY) top = Math.max(top, Math.min((d + y0) / 2, y0 + 0.12 * h));
+    else if (neighborCenterY > centerY) bottom = Math.min(bottom, Math.max((y1 + b) / 2, y1 - 0.12 * h));
   }
   let left = Math.max(0, round(x0 - 0.25 * h));
   let right = Math.min(width, round(x1 + 0.25 * h));

@@ -25,3 +25,10 @@ public/ort-wasm-*.mjs
 public/ort-wasm-*.wasm
 .agents/skills/design-hillclimb/evals/
 .superpowers/sdd/
+benchmarks/
+docs/ui-audit/
+public/upstream/*
+!public/upstream/bridge.py
+!tests/fixtures/arabic-table.png
+!tests/fixtures/arabic_sample.png
+!tests/fixtures/native-line.f32
