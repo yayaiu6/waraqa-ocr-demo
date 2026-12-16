@@ -1,0 +1,29 @@
+{
+  "name": "waraqa-local-ocr",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "serve": "vite --host 127.0.0.1",
+    "serve:static": "vite preview --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "bench:reference": "python scripts/reference_inference.py"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.0",
+    "vite": "^7.3.1"
+  },
+  "dependencies": {
+    "@techstark/opencv-js": "4.11.0-release.1",
+    "clipper-lib": "6.4.2",
+    "dompurify": "^3.3.0",
+    "onnxruntime-web": "^1.31.1",
+    "pdfjs-dist": "^6.5.438",
+    "pyodide": "0.27.7"
+  },
+  "optionalDependencies": {
+    "docx": "^9.5.1"
+  }
+}

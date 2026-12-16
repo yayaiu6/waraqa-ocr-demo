@@ -1,0 +1,48 @@
+{
+  "recognizers": {
+    "v1": {
+      "label": "Waraqa v1 · High precision",
+      "precision": "FP16 weights",
+      "size": 24262301,
+      "sha256": "4b365feb518204c465543c94174d839234c07d3f00444d1ed9b7d963ee3b65d5",
+      "url": "https://huggingface.co/ieasybooks-org/waraqa/resolve/main/models/v1.onnx",
+      "input": { "image": "image", "widths": "widths", "lineHeight": 64, "padRight": 16 },
+      "output": { "logits": "logprobs", "lengths": "lengths", "classes": 224 }
+    },
+    "v1-int8": {
+      "label": "Waraqa v1 · Compact INT8",
+      "precision": "Dynamic INT8",
+      "size": 14430201,
+      "sha256": "37acb6288f5d557b0dbf16cbd864baa7aedd6cd10e630fbf8f4f2b5ce5b9f8a6",
+      "url": "https://huggingface.co/ieasybooks-org/waraqa/resolve/main/models/v1-int8.onnx",
+      "input": { "image": "image", "widths": "widths", "lineHeight": 64, "padRight": 16 },
+      "output": { "logits": "logprobs", "lengths": "lengths", "classes": 224 }
+    }
+  },
+  "documentModels": {
+    "couplets": {
+      "label": "Waraqa poetry couplet pairing",
+      "size": 7651657,
+      "sha256": "dde9a28ca81d40702cce02293f76321425727a976eb74cddb74b15693f649139",
+      "url": "https://huggingface.co/ieasybooks-org/waraqa/resolve/main/book/couplets.onnx"
+    },
+    "lines": {
+      "label": "Waraqa book text-line detector · DBNet",
+      "size": 4826590,
+      "sha256": "6e58ad7b36ebe196f8dfabc26bb5a47e2dde247d8aba0c084149a00ef67af85e",
+      "url": "https://huggingface.co/ieasybooks-org/waraqa/resolve/main/book/lines.onnx"
+    },
+    "layout": {
+      "label": "Waraqa turath layout detector · RT-DETRv2",
+      "size": 171773250,
+      "sha256": "5ce841cb310364d095f77e3093f5c105f87ee31292b3699cc8827713740b399e",
+      "url": "https://huggingface.co/ieasybooks-org/waraqa/resolve/main/book/layout.onnx"
+    },
+    "tables": {
+      "label": "Waraqa table structure · SLANet+",
+      "size": 7758305,
+      "sha256": "d57a942af6a2f57d6a4a0372573c696a2379bf5857c45e2ac69993f3b334514b",
+      "url": "https://huggingface.co/ieasybooks-org/waraqa/resolve/main/book/tables.onnx"
+    }
+  }
+}
