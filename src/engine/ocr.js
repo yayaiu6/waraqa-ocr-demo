@@ -32,10 +32,6 @@ export class OcrEngine {
       } else if (data.type === "diagnostic") {
         this.onEvent?.({ type: "diagnostic", ...data });
       }
-      if (import.meta.env.MODE === "benchmark" && data.type === "status"
-        && data.stage?.startsWith("benchmark:")) {
-        this.onEvent?.({ ...data, type: "benchmark-stage" });
-      }
     };
   }
 

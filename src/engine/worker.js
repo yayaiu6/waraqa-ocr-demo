@@ -27,13 +27,15 @@ let alphabet;
 let modelVersion;
 let cancelled = false;
 let detectorSession;
-  let tableSession;
+let tableSession;
+let layoutSession;
 let coupletSession;
 let sharedAbort;
 let inferenceMs;
 const lifecycle = { loads: {}, sessions: {}, releases: 0 };
 
 async function loadSession(name, model, stage, signal, prepare = (buffer) => buffer, optimization = "all") {
+  post("status", { stage: "model:loading", model: name, modelLabel: model.label });
   const start = performance.now();
   const blob = await ensureModel(model, (progress) => post("progress", { stage, ...progress }), signal);
   const acquired = performance.now();
@@ -48,6 +50,10 @@ async function loadSession(name, model, stage, signal, prepare = (buffer) => buf
     sessionMs: performance.now() - creating,
   };
   lifecycle.sessions[name] = (lifecycle.sessions[name] ?? 0) + 1;
+  stage(`model:loaded:${name}`, {
+    phase: "initialization", model: name, modelLabel: model.label,
+    elapsedMs: performance.now() - start, lifecycle: { ...lifecycle.sessions },
+  });
   return created;
 }
 
@@ -56,6 +62,7 @@ async function releaseSession(name, value) {
   await value.release();
   lifecycle.releases += 1;
   if (lifecycle.sessions[name]) lifecycle.sessions[name] = Math.max(0, lifecycle.sessions[name] - 1);
+  stage(`model:released:${name}`, { phase: "initialization", model: name, lifecycle: { ...lifecycle.sessions } });
 }
 
 async function runModel(name, model, feeds) {
@@ -104,37 +111,22 @@ function post(type, data = {}) {
   self.postMessage({ type, ...data });
 }
 
-function stage(name) {
-  post("status", { stage: `benchmark:${name}` });
+let activePageNumber;
+function stageEvent(name, detail = {}) {
+  post("status", {
+    stage: name, phase: detail.phase ?? "engine", at: performance.now(),
+    pageNumber: detail.pageNumber ?? activePageNumber, ...detail,
+  });
 }
 
-if (import.meta.env.MODE === "benchmark") {
-  stage("worker:module-ready");
-  self.addEventListener("error", (event) => {
-    try {
-      post("diagnostic", {
-        stage: "worker:error",
-        message: event.message,
-        filename: event.filename,
-        line: event.lineno,
-        column: event.colno,
-      });
-    } catch {}
-  });
-  self.addEventListener("unhandledrejection", (event) => {
-    try {
-      post("diagnostic", {
-        stage: "worker:unhandled-rejection",
-        message: event.reason?.stack ?? event.reason?.message ?? String(event.reason),
-      });
-    } catch {}
-  });
+function stage(name, detail = {}) {
+  stageEvent(name, detail);
 }
 
 async function load(version, signal) {
   const entry = manifest.recognizers[version];
   if (!entry) throw new Error("Unknown Waraqa model variant.");
-  post("status", { stage: "initializing-wasm" });
+  post("status", { stage: "initializing-wasm", phase: "initialization", model: version, modelLabel: entry.label, at: performance.now() });
   const created = await loadSession(version, entry, "download", signal);
   const previous = session;
   session = created;
@@ -144,11 +136,14 @@ async function load(version, signal) {
     await previous.release();
     lifecycle.releases += 1;
   }
-  post("status", { stage: "model-ready" });
+  post("status", { stage: "model-ready", phase: "initialization", model: version, modelLabel: entry.label, at: performance.now() });
 }
 
 async function ensureLoaded(version, signal) {
-  if (session && modelVersion === version) return;
+  if (session && modelVersion === version) {
+    stage(`model:reused:${version}`, { phase: "initialization", model: version, modelLabel: manifest.recognizers[version].label });
+    return;
+  }
   if (WARAQA_ALPHABET.length !== 223) throw new Error("Waraqa vocabulary integrity check failed.");
   await load(version, signal);
 }
@@ -164,7 +159,11 @@ function fitLine(cv, line) {
 
 async function recognizeTable(pageCanvas, region, signal) {
   const model = manifest.documentModels.tables;
-  tableSession = await loadSession("tables", model, "table-download", signal, prepareTableModel, "disabled");
+  if (!tableSession) {
+    tableSession = await loadSession("tables", model, "table-download", signal, prepareTableModel, "disabled");
+  } else {
+    stage("model:reused:tables", { phase: "initialization", model: "tables", modelLabel: model.label });
+  }
 
   const [x0, y0, x1, y1] = region.box.map(Math.trunc);
   const left = Math.max(0, x0 - 8), top = Math.max(0, y0 - 8);
@@ -190,20 +189,20 @@ async function recognizeTable(pageCanvas, region, signal) {
     const tensor = new ort.Tensor("float32", data, [1, 3, size, size]);
   let outputs;
   try {
+    stage("tables:preprocess:start", { phase: "preprocess" });
     outputs = await runModel("tables", tableSession, { x: tensor });
+    stage("tables:postprocess:start", { phase: "postprocess" });
     const locations = outputs["save_infer_model/scale_0.tmp_0"];
     const probabilities = outputs["save_infer_model/scale_1.tmp_0"];
     return decodeTableCells(probabilities.data, locations.data, side, left, top);
   } finally {
     tensor.dispose();
     Object.values(outputs ?? {}).forEach((value) => value.dispose?.());
-    await releaseSession("tables", tableSession);
-    tableSession = undefined;
   }
 }
 
 async function recognize(lines, signal, inspect = false) {
-  stage("reader:start");
+  stage("reader:preprocess:start", { phase: "preprocess", lineCount: lines.length });
   if (!lines.length) return [];
   const cv = await vision();
   const order = lines.map((line, index) => ({ index, width: Math.min(2048, line.width * 64 / line.height) }))
@@ -219,12 +218,12 @@ async function recognize(lines, signal, inspect = false) {
     batch.forEach(({ index }, i) => { results[index] = recognized[i]; });
     start = end;
   }
-  stage("reader:complete");
+  stage("reader:postprocess:complete", { phase: "postprocess", lineCount: results.length });
   return results;
 }
 
 async function recognizeBatch(fitted, signal, inspect) {
-  stage(`reader:batch:${fitted.length}`);
+  stage(`reader:preprocess:batch:${fitted.length}`, { phase: "preprocess", lineCount: fitted.length });
   const paddedWidth = Math.ceil((Math.max(...fitted.map((line) => line.width)) + 16) / 4) * 4;
   const height = 64;
   const input = new Float32Array(fitted.length * height * paddedWidth);
@@ -291,14 +290,15 @@ async function recognizeBatch(fitted, signal, inspect) {
 }
 
 async function recognizeDocumentPage(page, signal, inspect, pageNumber) {
-  stage("page:start");
+  activePageNumber = pageNumber;
+  stage("page:start", { phase: "preprocess", pageNumber });
   const started = performance.now();
   const bitmap = page;
   const maxSourceSide = Math.max(bitmap.width, bitmap.height);
   stage(`bitmap:${bitmap.width}x${bitmap.height}`);
   const width = bitmap.width;
   const height = bitmap.height;
-  stage(`raster:${width}x${height}`);
+  stage(`raster:${width}x${height}`, { phase: "preprocess", width, height });
   const canvas = new OffscreenCanvas(width, height);
   const context = canvas.getContext("2d", { willReadFrequently: true });
   context.fillStyle = "white";
@@ -314,14 +314,14 @@ async function recognizeDocumentPage(page, signal, inspect, pageNumber) {
   const detected = await detectLines(gray, width, height, signal, inspect);
   const detectionReady = performance.now();
   const boxes = detected.boxes;
-  stage(`lines:detected:${boxes.length}`);
+  stage(`lines:detected:${boxes.length}`, { phase: "postprocess", lineCount: boxes.length, detections: detected.detections });
   const lines = boxes.map((box) => {
     const crop = lineCrop(gray, width, height, box, boxes);
     return crop.width ? crop : { width: 1, height: 1, data: Uint8Array.of(255) };
   });
   const cropsReady = performance.now();
   const recognition = await recognize(lines, signal, inspect);
-  stage(`lines:recognized:${recognition.length}`);
+  stage(`lines:recognized:${recognition.length}`, { phase: "postprocess", lineCount: recognition.length });
   recognition.forEach((line, index) => {
     const detection = detected.detections?.[index];
     if (detection) {
@@ -346,15 +346,15 @@ async function recognizeDocumentPage(page, signal, inspect, pageNumber) {
   }
   const recognitionReady = performance.now();
   const layout = await detectLayout(canvas, width, height, signal);
-  stage(`layout:regions:${layout.length}`);
+  stage(`layout:regions:${layout.length}`, { phase: "postprocess", regionCount: layout.length, regions: layout });
   const layoutReady = performance.now();
   const upstream = await reconstructUpstream(new URL("upstream/", wasmBase), {
     name: `page-${pageNumber}`, width, height, boxes, regions: layout,
     visuals: recognition.map((line) => line.visual),
     texts: recognition.map((line) => line.text),
   }, gray, (name, descriptor, ...buffers) => upstreamInference(name, descriptor, buffers, signal));
-  stage(`reconstruction:lines:${upstream.page.lines.length}`);
-  stage("reconstruction:complete");
+  stage(`reconstruction:lines:${upstream.page.lines.length}`, { phase: "reconstruction", lineCount: upstream.page.lines.length });
+  stage("reconstruction:complete", { phase: "reconstruction" });
   const ordered = upstream.page.order.map((index, order) => ({
     ...recognition[index], ...upstream.page.lines[index], order,
   }));
@@ -380,16 +380,19 @@ async function recognizeDocumentPage(page, signal, inspect, pageNumber) {
 }
 
 async function detectLines(gray, width, height, signal, inspect) {
-  stage("dbnet:start");
+  stage("dbnet:preprocess:start", { phase: "preprocess", model: "lines", modelLabel: manifest.documentModels.lines.label });
   let tensor;
   let output;
   try {
     const detector = manifest.documentModels.lines;
     if (!detectorSession) {
       detectorSession = await loadSession("lines", detector, "detector-download", signal);
+    } else {
+      stageEvent("model:reused:lines", { model: "lines", modelLabel: detector.label });
     }
     const cv = await vision();
     const prepared = dbnetImage(cv, gray, width, height);
+    stage("dbnet:inference:start", { phase: "inference", model: "lines", modelLabel: detector.label, inputShape: prepared.shape });
     tensor = new ort.Tensor("float32", prepared.data, prepared.shape);
     output = await runModel("lines", detectorSession, { x: tensor });
     stage("dbnet:complete");
@@ -398,6 +401,7 @@ async function detectLines(gray, width, height, signal, inspect) {
     const score = map.data;
     const rejected = inspect ? [] : undefined;
     const detections = dbnetPolygons(cv, score, mapW, mapH, prepared, rejected);
+    stage("dbnet:postprocess:complete", { phase: "postprocess", detectionCount: detections.length });
     return { boxes: detections.map(({ box }) => box), detections, rejected, detector: "Waraqa DBNet" };
   } catch (error) {
     signal.throwIfAborted();
@@ -447,9 +451,10 @@ function refineProjectionBox(gray, width, box) {
 }
 
 async function detectLayout(source, width, height, signal) {
-  stage("layout:start");
+  stage("layout:preprocess:start", { phase: "preprocess", model: "layout", modelLabel: manifest.documentModels.layout.label });
   const model = manifest.documentModels.layout;
-  const activeLayoutSession = await loadSession("layout", model, "layout-download", signal);
+  if (!layoutSession) layoutSession = await loadSession("layout", model, "layout-download", signal);
+  else stage("model:reused:layout", { phase: "initialization", model: "layout", modelLabel: model.label });
   let inputTensor;
   let outputs;
   let logits;
@@ -469,18 +474,19 @@ async function detectLayout(source, width, height, signal) {
     tensor = new Float32Array(3 * size * size);
     for (let p = 0; p < size * size; p += 1) for (let c = 0; c < 3; c += 1) tensor[c * size * size + p] = px[p * 4 + c] / 255;
     inputTensor = new ort.Tensor("float32", tensor, [1, 3, size, size]);
-    outputs = await runModel("layout", activeLayoutSession, { image: inputTensor });
+    stage("layout:inference:start", { phase: "inference", model: "layout", modelLabel: model.label, inputShape: inputTensor.dims });
+    outputs = await runModel("layout", layoutSession, { image: inputTensor });
+    stage("layout:postprocess:start", { phase: "postprocess", model: "layout" });
     const labels = ["caption","footnote","formula","list_item","page_footer","page_header","picture","section_header","table","text","title","document_index","code","checkbox_selected","checkbox_unselected","form","key_value_region","matn","sharh","marginalia"];
     logits = new Float32Array(outputs.logits.data);
     boxes = new Float32Array(outputs.boxes.data);
-    await releaseSession("layout", activeLayoutSession);
     inputTensor.dispose();
     inputTensor = undefined;
     tensor = undefined;
     Object.values(outputs ?? {}).forEach((value) => value.dispose?.());
     outputs = undefined;
     const regions = layoutRegions(logits, boxes, labels, fittedWidth, fittedHeight, padX, padY, scale);
-    stage("layout:complete");
+    stage("layout:complete", { phase: "postprocess", regionCount: regions.length });
     logits = undefined;
     boxes = undefined;
     return regions;
@@ -506,9 +512,7 @@ function orderByLayout(recognition, boxes, regions) {
 }
 
 self.onmessage = async ({ data }) => {
-  stage(`message:${data.type}:start`);
   if (data.type === "ping") {
-    stage("message:ping:ready");
     if (!session && !sharedAbort && self.crossOriginIsolated && [1, 2, 4].includes(data.threads)) {
       ort.env.wasm.numThreads = data.threads;
     }
@@ -530,7 +534,7 @@ self.onmessage = async ({ data }) => {
     return;
   }
   if (data.type !== "recognize" && data.type !== "recognizePage") return;
-  stage(`message:${data.type}:accepted`);
+  stage(`message:${data.type}:accepted`, { phase: "initialization", model: data.version, modelLabel: manifest.recognizers[data.version]?.label });
   cancelled = false;
   const controller = new AbortController();
   sharedAbort = controller;
@@ -555,7 +559,7 @@ self.onmessage = async ({ data }) => {
       });
     }
     post("result", { results, version: modelVersion, requestType: data.type });
-    stage(`message:${data.type}:complete`);
+    stage(`message:${data.type}:complete`, { phase: "complete", pageNumber: data.pageNumber });
   } catch (error) {
     post("error", { message: error?.message ?? String(error), name: error?.name ?? "Error", requestType: data.type });
   } finally {
@@ -571,4 +575,5 @@ self.addEventListener("close", () => {
   detectorSession?.release();
   tableSession?.release();
   coupletSession?.release();
+  layoutSession?.release();
 });

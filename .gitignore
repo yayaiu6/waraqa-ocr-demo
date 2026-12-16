@@ -23,3 +23,5 @@ coverage/
 .superpowers/**
 public/ort-wasm-*.mjs
 public/ort-wasm-*.wasm
+.agents/skills/design-hillclimb/evals/
+.superpowers/sdd/

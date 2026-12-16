@@ -5,6 +5,7 @@ import { toMarkdown, toPlainText, toStructuredJson } from "./engine/document.js"
 import { exportResult } from "./engine/export.js";
 import { renderPreview } from "./ui/preview.js";
 import { ensureModel, listModels, deleteModel, cacheModel } from "./engine/cache.js";
+import { completedPipelineStages, resolvePipelineStage } from "./engine/pipeline.js";
 import manifest from "./engine/models.json";
 
 const icons = {
@@ -16,7 +17,7 @@ const icons = {
 
 const app = document.querySelector("#app");
 const engine = new OcrEngine({ threads: Number(new URLSearchParams(location.search).get("threads") ?? 1) });
-const state = { source: null, pageIndex: 0, pages: [], selectedPage: null, running: false, cancelled: false, zoom: 1, startedAt: 0, tab: "plain", version: localStorage.getItem("waraqa-model") ?? "v1-int8" };
+const state = { source: null, pageIndex: 0, pages: [], selectedPage: null, running: false, cancelled: false, zoom: 1, startedAt: 0, tab: "plain", version: localStorage.getItem("waraqa-model") ?? "v1-int8", events: [], activeStage: null, completedPages: 0 };
 if (import.meta.env.DEV || import.meta.env.MODE === "benchmark") {
   Object.defineProperty(window, "__waraqaState", { configurable: false, enumerable: false, get: () => state });
 }
@@ -27,7 +28,7 @@ app.innerHTML = `
       <div class="brand"><div class="brand-mark">و</div> waraqa <small>DOCUMENT OCR</small></div>
       <div class="topbar-right"><div class="privacy">${icons.lock}<span>Files stay on this device</span></div><button class="button" id="models-btn">Models</button><div class="avatar">W</div></div>
     </header>
-    <main class="workspace">
+   <main class="workspace">
       <section class="left-column">
         <div class="section-head"><div><div class="eyebrow">Workspace</div><h1>Your document</h1></div><button class="button" id="new-doc">${icons.upload} New document</button></div>
         <div class="notice" id="notice"></div>
@@ -39,13 +40,6 @@ app.innerHTML = `
         <div class="upload-bar" id="file-bar" hidden><div class="file-icon">${icons.file}</div><div class="file-info"><div class="file-name" id="file-name"></div><div class="file-detail" id="file-detail"></div></div><button class="button icon" id="remove-file" aria-label="Remove document">×</button></div>
         <div class="viewer" id="viewer"><div class="viewer-placeholder">${icons.scan}<span>Your page preview will appear here</span></div><div class="viewer-toolbar"><button class="button" id="zoom-out" aria-label="Zoom out">−</button><button class="button" id="zoom-value">100%</button><button class="button" id="zoom-in" aria-label="Zoom in">+</button><button class="button" id="rotate" aria-label="Rotate">↻</button></div></div>
         <div class="page-strip" id="page-strip"><button class="thumb-add" id="add-page" aria-label="Add document">+</button></div>
-        <div class="process-panel">
-          <label><input id="capture-inspection" type="checkbox"> Capture model inputs for inspection</label>
-          <label><input id="capture-tensors" type="checkbox"> Capture float32 tensors for comparison</label>
-          <div class="process-title"><span>Recognition settings</span><select class="select" id="model-select"><option value="v1-int8">Fast · INT8</option><option value="v1">High precision</option></select></div>
-          <div class="process-meta"><span id="progress-label">Ready to process</span><span id="progress-count">0%</span></div><div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
-          <div class="process-actions"><button class="button" id="cancel-btn" disabled>Cancel</button><button class="button primary" id="process-btn" disabled>Recognize document →</button></div>
-        </div>
       </section>
       <section class="right-column">
         <div class="section-head"><div><div class="eyebrow">Extracted content</div><h1>Review & export</h1><div class="subhead" id="result-subhead">Recognized text appears here</div></div></div>
@@ -53,18 +47,56 @@ app.innerHTML = `
         <div class="editor-wrap"><textarea class="editor" id="editor" placeholder="Your recognized content will appear here. Upload an Arabic document and select Recognize to begin." spellcheck="false" dir="auto"></textarea><div class="preview" id="preview" dir="rtl"></div><pre class="json-view" id="json-view"></pre></div>
       </section>
     </main>
-    <details id="pipeline-inspector"><summary>Pipeline inspector</summary>
-      <div id="inspect-layers">
-        <label><input type="checkbox" value="layout" checked> Layout</label>
-        <label><input type="checkbox" value="lines" checked> Lines</label>
-        <label><input type="checkbox" value="cells"> Table cells</label>
-        <label><input type="checkbox" value="order"> Reading order</label>
+    <aside class="pipeline-panel" aria-labelledby="pipeline-title">
+      <div class="pipeline-heading"><div><div class="eyebrow">Live processing</div><h2 id="pipeline-title">Pipeline</h2></div><span class="run-state" id="pipeline-state">Idle</span></div>
+      <section class="model-status" aria-live="polite">
+        <div class="model-mark">و</div><div class="model-copy"><strong id="active-model">Waraqa OCR</strong><span id="model-state">Waiting for a document</span></div>
+      </section>
+      <div class="pipeline-summary"><span id="progress-label">Ready to process</span><span id="progress-count">0 / 0</span></div>
+      <div class="progress-track" role="progressbar" id="pipeline-progress" aria-label="Document processing progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="progress-fill"></div></div>
+      <ol class="stage-list" id="stage-list" aria-live="polite">
+        <li data-stage="initialization"><i></i><span>Model initialization</span><small>Pending</small></li>
+        <li data-stage="preprocess"><i></i><span>Preprocessing</span><small>Pending</small></li>
+        <li data-stage="detection"><i></i><span>Line detection · DBNet</span><small>Pending</small></li>
+        <li data-stage="recognition"><i></i><span>Recognition · Waraqa</span><small>Pending</small></li>
+        <li data-stage="layout"><i></i><span>Layout · RT-DETRv2</span><small>Pending</small></li>
+        <li data-stage="reconstruction"><i></i><span>Reading order & reconstruction</span><small>Pending</small></li>
+        <li data-stage="render"><i></i><span>Document rendering & export</span><small>Pending</small></li>
+      </ol>
+      <div class="pipeline-meta"><span>Elapsed <strong id="elapsed">—</strong></span><span id="stage-elapsed">Stage —</span></div>
+      <div class="process-panel">
+        <div class="process-title"><span>Recognition model</span><select class="select" id="model-select" aria-label="Recognition model"><option value="v1-int8">Compact · INT8</option><option value="v1">High precision</option></select></div>
+        <label class="capture-option"><input id="capture-inspection" type="checkbox"> Save crops and model inputs for inspection</label>
+        <label class="capture-option secondary"><input id="capture-tensors" type="checkbox"> Also capture float32 tensors (uses more memory)</label>
+        <div class="process-actions"><button class="button" id="cancel-btn" disabled>Cancel</button><button class="button primary" id="process-btn" disabled>Recognize document</button></div>
       </div>
-      <div id="inspect-overlay"></div>
-      <label>Line in reading order <select id="inspect-line" aria-label="Line in reading order"></select></label>
-      <div id="inspect-images"></div><pre id="inspect-data"></pre>
-    </details>
-    <footer class="statusline"><span><i class="status-dot"></i><span id="engine-status">Waraqa OCR engine · runs locally</span></span><span id="elapsed"></span><span>No document is sent to a server</span></footer>
+      <details class="inspector" id="pipeline-inspector">
+        <summary><span>Inspect this document</span><small id="inspector-count">No results yet</small></summary>
+        <div class="inspector-body">
+          <div class="inspect-tabs" role="tablist" aria-label="Inspection views">
+            <button class="inspect-tab active" type="button" data-inspect-tab="overlays">Overlays</button>
+            <button class="inspect-tab" type="button" data-inspect-tab="lines">Lines & crops</button>
+            <button class="inspect-tab" type="button" data-inspect-tab="structure">Structure</button>
+            <button class="inspect-tab" type="button" data-inspect-tab="metrics">Metrics</button>
+          </div>
+          <section class="inspect-view active" data-inspect-view="overlays">
+            <div class="layer-controls" id="inspect-layers">
+              <label><input type="checkbox" value="layout" checked> Layout</label>
+              <label><input type="checkbox" value="lines" checked> Lines</label>
+              <label><input type="checkbox" value="cells"> Table cells</label>
+              <label><input type="checkbox" value="order" checked> Reading order</label>
+            </div><div id="inspect-overlay"></div>
+          </section>
+          <section class="inspect-view" data-inspect-view="lines">
+            <label class="inspect-select-label">Select a detected line<select id="inspect-line" aria-label="Line in reading order"></select></label>
+            <div id="inspect-images"></div><pre id="inspect-data"></pre>
+          </section>
+          <section class="inspect-view" data-inspect-view="structure"><div id="inspect-structure"></div></section>
+          <section class="inspect-view" data-inspect-view="metrics"><pre id="inspect-metrics"></pre></section>
+        </div>
+      </details>
+    </aside>
+    <footer class="statusline"><span><i class="status-dot"></i><span id="engine-status">Waraqa OCR engine · runs locally</span></span><span>No document leaves this device</span><span>Local WASM inference</span></footer>
   </div>`;
 
 const $ = (selector) => document.querySelector(selector);
@@ -85,10 +117,10 @@ function showInspection(reset = false) {
   const line = page?.lines[select.selectedIndex];
   const captured = page?.inspection?.[select.selectedIndex];
   if (reset) drawInspectionOverlay(page);
-  $("#inspect-data").textContent = page?.metrics
-    ? JSON.stringify({ line, rejected: page.rejected, metrics: page.metrics }, null, 2)
-    : "No processed page selected.";
-  for (const [label, blob] of [["Recognition crop", captured?.cropImage], ["Model input (including batch padding)", captured?.inputImage]]) {
+  $("#inspect-data").textContent = line
+    ? JSON.stringify({ text: line.text, visual: line.visual, confidence: line.confidence, detectionScore: line.detectionScore, role: line.role, order: line.order, box: line.box, layoutScore: line.layoutScore }, null, 2)
+    : page?.inspection ? "Select a detected line to inspect." : "Enable crop capture before processing to inspect model inputs.";
+  for (const [label, blob] of [["Original recognition crop", captured?.cropImage], ["Preprocessed Waraqa model input", captured?.inputImage]]) {
     if (!blob) continue;
     const figure = document.createElement("figure");
     const caption = document.createElement("figcaption");
@@ -109,6 +141,24 @@ function showInspection(reset = false) {
     inspectionUrls.push(link.href);
     images.append(link);
   }
+  $("#inspect-structure").replaceChildren();
+  if (page) {
+    const structure = document.createElement("pre");
+    structure.textContent = JSON.stringify({
+      readingOrder: page.reconstruction?.page?.order,
+      couplets: page.reconstruction?.page?.pairs,
+      entries: page.reconstruction?.page?.entries,
+      layout: page.layout, tables: page.tables,
+      assets: page.reconstruction?.page?.assets,
+    }, null, 2);
+    $("#inspect-structure").append(structure);
+  } else $("#inspect-structure").textContent = "Process a page to inspect its detected structure.";
+  $("#inspect-metrics").textContent = page?.metrics
+    ? JSON.stringify({ ...page.metrics, stages: state.events.filter((event) => event.pageNumber === page.pageNumber) }, null, 2)
+    : "Stage timings appear here after processing.";
+  $("#inspector-count").textContent = page?.lines?.length
+    ? `${page.lines.length} lines · ${page.layout?.length ?? 0} regions`
+    : "No results yet";
 }
 
 function drawInspectionOverlay(page) {
@@ -127,7 +177,15 @@ function drawInspectionOverlay(page) {
     ctx.font = "14px sans-serif";
     for (const [index, item] of items.entries()) {
       const [x0, y0, x1, y1] = item.box.map((coordinate) => coordinate * scale);
-      if (numbered) ctx.fillText(String(index + 1), x1 + 2, y0 + 13);
+      if (numbered) {
+        ctx.beginPath();
+        ctx.arc((x0 + x1) / 2, (y0 + y1) / 2, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "white";
+        ctx.textAlign = "center";
+        ctx.fillText(String(index + 1), (x0 + x1) / 2, (y0 + y1) / 2 + 4);
+        ctx.fillStyle = color;
+      }
       else if (item.polygon) {
         ctx.beginPath();
         item.polygon.forEach(([x, y], i) => {
@@ -141,7 +199,7 @@ function drawInspectionOverlay(page) {
   };
   if (layers.has("layout")) draw(page.layout ?? [], "#6435b7");
   if (layers.has("lines")) draw(page.lines, "#007a40");
-  if (layers.has("cells")) draw(page.tables.flatMap((table) => table.cells ?? []), "#bb4c00");
+  if (layers.has("cells")) draw((page.tables ?? []).flatMap((table) => table.cells ?? []), "#bb4c00");
   if (layers.has("order")) draw(page.lines, "#003fb6", true);
   canvas.setAttribute("aria-label", "Source page with selected OCR layers");
   canvas.onclick = (event) => {
@@ -159,13 +217,15 @@ function drawInspectionOverlay(page) {
 
 $("#inspect-line").onchange = () => showInspection();
 $("#inspect-layers").onchange = () => drawInspectionOverlay(state.pages[state.pageIndex]);
-$("#pipeline-inspector").ontoggle = (event) => {
-  if (event.currentTarget.open) showInspection(true);
-  else {
-    inspectionUrls.forEach((url) => URL.revokeObjectURL(url));
-    inspectionUrls = [];
-  }
-};
+$("[data-inspect-tab]").parentElement.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-inspect-tab]");
+  if (!button) return;
+  document.querySelectorAll(".inspect-tab").forEach((tab) => tab.classList.toggle("active", tab === button));
+  document.querySelectorAll(".inspect-view").forEach((view) =>
+    view.classList.toggle("active", view.dataset.inspectView === button.dataset.inspectTab));
+  if (button.dataset.inspectTab === "lines") showInspection(true);
+});
+$("#pipeline-inspector").ontoggle = () => showInspection(true);
 
 function activeDocument() {
   return { pages: state.pages, markdown: state.markdown, upstreamPages: state.pages.map(({ reconstruction }) => reconstruction?.page).filter(Boolean) };
@@ -228,6 +288,7 @@ async function openFiles(files) {
     $("#progress-label").textContent = "Loading document…";
     const source = await loadDocument(file, { onProgress: ({ completed, total }) => progress(completed / total * 10, `Rendering pages · ${completed} of ${total}`) });
     state.source = source;
+    state.done = false; state.completedPages = 0; state.events = []; state.activeStage = null;
     state.markdown = undefined;
     state.ingestionMs = performance.now() - ingestionStarted;
     state.pages = source.pages.map((page) => ({ ...page, lines: [], tables: [] }));
@@ -239,6 +300,9 @@ async function openFiles(files) {
     if (source.nativeText) notice("Selectable PDF text is detected. This version currently renders pages and runs OCR; native text extraction is informational only.");
     $("#process-btn").disabled = false;
     $("#progress-label").textContent = source.nativeText ? "PDF text layer available · OCR remains selectable" : "Ready to process";
+    $("#active-model").textContent = manifest.recognizers[state.version].label;
+    $("#model-state").textContent = "Ready · initializes on first recognition";
+    $("#pipeline-state").textContent = "Ready";
     redrawViewer(); redrawThumbnails(); updateOutput();
   } catch (error) {
     notice(error.message || "Could not read this file.", true);
@@ -247,14 +311,54 @@ async function openFiles(files) {
 }
 
 function progress(percent, label) {
-  $("#progress-fill").style.width = `${Math.max(0, Math.min(100, percent))}%`;
-  $("#progress-count").textContent = `${Math.round(percent)}%`;
+  const value = Math.max(0, Math.min(100, percent));
+  $("#progress-fill").style.width = `${value}%`;
+  $("#progress-count").textContent = `${state.completedPages} / ${state.pages.length} pages`;
+  $("#pipeline-progress").setAttribute("aria-valuenow", String(Math.round(value)));
   $("#progress-label").textContent = label;
+}
+
+const phaseLabels = {
+  initialization: "Model initialization",
+  preprocess: "Preprocessing",
+  inference: "Model inference",
+  postprocess: "Postprocessing",
+  reconstruction: "Document reconstruction",
+  render: "Document rendering",
+};
+
+function renderPipeline(event) {
+  if (event) {
+    state.events.push(event);
+    if (state.events.length > 500) state.events.shift();
+    state.activeStage = event;
+  }
+  const current = state.activeStage;
+  const currentModel = current?.modelLabel ?? manifest.recognizers[state.version].label;
+  $("#active-model").textContent = currentModel;
+  $("#model-state").textContent = current?.stage?.startsWith("model:reused:")
+    ? "Persistent session reused"
+    : current?.stage?.startsWith("model:loaded:")
+      ? "Session ready · cached for this run"
+      : current?.stage === "model:loading" || current?.stage === "initializing-wasm"
+        ? "Initializing locally in WebAssembly…" : current?.stage ? "Running locally · " + (phaseLabels[current.phase] ?? current.phase ?? "processing") : "Waiting for a document";
+  const active = resolvePipelineStage(current?.stage, current?.phase);
+  const completedGroups = new Set(completedPipelineStages(state.events, state.done));
+  document.querySelectorAll("#stage-list li").forEach((item) => {
+    item.classList.toggle("active", item.dataset.stage === active && state.running);
+    item.classList.toggle("complete", completedGroups.has(item.dataset.stage) || (!state.running && state.done));
+    item.querySelector("small").textContent = item.classList.contains("active") ? "In progress"
+      : item.classList.contains("complete") ? "Complete" : "Pending";
+  });
+  $("#pipeline-state").textContent = state.running ? "Processing" : state.done ? "Complete" : state.cancelled ? "Cancelled" : "Ready";
+  if (state.running && state.startedAt) $("#elapsed").textContent = `${((performance.now() - state.startedAt) / 1000).toFixed(1)} s`;
+  if (current?.at && state.running) $("#stage-elapsed").textContent = `${phaseLabels[phase] ?? "Stage"} · ${((performance.now() - current.at) / 1000).toFixed(1)} s`;
 }
 
 async function processDocument() {
   if (!state.source || state.running) return;
   state.running = true; state.cancelled = false; state.startedAt = performance.now();
+  state.done = false; state.events = []; state.activeStage = null; state.completedPages = 0;
   state.markdown = undefined;
   const inspect = $("#capture-tensors").checked ? "tensors" : $("#capture-inspection").checked;
   $("#process-btn").disabled = true; $("#cancel-btn").disabled = false;
@@ -264,7 +368,8 @@ $("#engine-status").textContent = `Loading ${manifest.recognizers[state.version]
   try {
     for (const page of active) {
       if (state.cancelled) break;
-      progress(5 + (completed / active.length) * 90, `Recognizing page ${completed + 1} of ${active.length}`);
+      progress(completed / active.length * 100, `Recognizing page ${completed + 1} of ${active.length}`);
+      renderPipeline();
       const bitmapStarted = performance.now();
       const bitmap = await createImageBitmap(page.canvas);
       const workerStarted = performance.now();
@@ -288,18 +393,22 @@ $("#engine-status").textContent = `Loading ${manifest.recognizers[state.version]
         ...result.results.metrics, documentIngestionMs: state.ingestionMs,
         bitmapMs: workerStarted - bitmapStarted, workerRoundTripMs,
       };
+      state.completedPages = completed + 1;
+      state.events.push(...(result.results.metrics.stageEvents ?? []));
       if ($("#pipeline-inspector").open) showInspection(true);
       completed += 1;
-      progress(5 + (completed / active.length) * 90, `Recognized ${completed} of ${active.length} pages`);
+      progress(completed / active.length * 100, `Recognized ${completed} of ${active.length} pages`);
       updateOutput();
     }
     if (!state.cancelled && completed) {
       try {
+      renderPipeline({ stage: "document:render:start", phase: "render", at: performance.now() });
       const rendered = await engine.renderBook(active.map((page) => ({
         ...page.reconstruction.page,
         assets: page.assets,
       })));
-        state.markdown = rendered.results;
+      state.markdown = rendered.results;
+      renderPipeline({ stage: "document:render:complete", phase: "render", at: performance.now() });
       } catch (error) {
         state.markdown = active.map((page) => page.reconstruction?.markdown ?? "")
           .filter(Boolean).join("\n\n---\n\n");
@@ -307,6 +416,7 @@ $("#engine-status").textContent = `Loading ${manifest.recognizers[state.version]
       }
     }
     state.done = !state.cancelled && completed > 0;
+    if (state.done) state.activeStage = { stage: "document:complete", phase: "complete", at: performance.now() };
     progress(state.cancelled ? (completed / active.length) * 100 : 100, state.cancelled ? `Cancelled after ${completed} page${completed === 1 ? "" : "s"}` : "Recognition complete");
     $("#elapsed").textContent = `${((performance.now() - state.startedAt) / 1000).toFixed(1)} s`;
     const firstMetrics = active.find((page) => page.metrics)?.metrics;
@@ -320,37 +430,34 @@ $("#engine-status").textContent = `Loading ${manifest.recognizers[state.version]
     $("#process-btn").disabled = false;
     $("#cancel-btn").disabled = true;
     updateOutput();
-    document.dispatchEvent(new CustomEvent("waraqa:benchmark-complete", {
-      detail: { completed, cancelled: state.cancelled, error: $("#notice").textContent },
-    }));
+    renderPipeline();
   }
 }
 
 engine.onEvent = (event) => {
-  if (event.type === "ready") $("#engine-status").textContent = "OCR worker ready · awaiting document";
-  if (event.type === "status" && event.stage === "loading-model") progress(2, "Loading recognition model…");
-  if (event.type === "status" && event.stage === "initializing-wasm") progress(4, "Initializing WebAssembly runtime…");
-  if (event.type === "status" && event.stage === "wasm-ready") progress(4.5, "WASM runtime ready · loading Waraqa model…");
-  if (event.type === "status" && event.stage === "model-ready") progress(5, "Waraqa model loaded · processing pages");
-  if (event.type === "status" && event.stage.startsWith("benchmark:")) {
-    $("#progress-label").textContent = event.stage;
+  if (event.type === "ready") {
+    $("#engine-status").textContent = "Waraqa OCR engine · runs locally";
+    return;
   }
-  if (event.type === "benchmark-stage") {
-    document.dispatchEvent(new CustomEvent("waraqa:benchmark-stage", { detail: event }));
-    $("#progress-label").textContent = event.stage;
-  }
-  if (event.type === "status" && event.stage.startsWith("benchmark:")) {
-    document.dispatchEvent(new CustomEvent("waraqa:benchmark-stage", { detail: event }));
-  }
-  if (event.type === "diagnostic") {
-    document.dispatchEvent(new CustomEvent("waraqa:benchmark-stage", { detail: event }));
+  if (event.type === "status") {
+    renderPipeline(event);
+    if (state.running) {
+      const phaseName = event.stage?.startsWith("dbnet") ? "Line detector · DBNet"
+        : event.stage?.startsWith("reader") || event.stage?.startsWith("lines:recognized") ? "Recognition · Waraqa"
+          : event.stage?.startsWith("layout") ? "Layout · RT-DETRv2"
+            : event.stage?.startsWith("upstream:couplets") ? "Poetry couplet inference"
+              : event.stage?.startsWith("reconstruction") ? "Reading order & reconstruction"
+                : event.stage?.startsWith("model:") || event.stage?.startsWith("initializing") ? "Model initialization"
+                  : phaseLabels[event.phase] ?? event.stage;
+      const label = event.modelLabel ? `${event.modelLabel} · ` : "";
+      $("#progress-label").textContent = `${label}${phaseName}`;
+      if (event.lineCount !== undefined && (event.stage?.startsWith("lines:") || event.stage?.startsWith("reader:"))) {
+        $("#progress-label").textContent = `${label}${event.lineCount} lines · ${phaseName}`;
+      }
+    }
   }
   if (event.type === "progress" && event.total) {
-    const percent = event.total ? event.received / event.total * 5 : 1;
-    const stage = event.stage.includes("layout") ? "layout model"
-      : event.stage.includes("table") ? "table model"
-        : event.stage.includes("detector") ? "line detector" : "recognition model";
-    progress(percent, `Downloading ${stage} · ${(event.received / 1024 / 1024).toFixed(1)} / ${(event.total / 1024 / 1024).toFixed(1)} MB`);
+    $("#model-state").textContent = `Downloading verified model · ${(event.received / 1024 / 1024).toFixed(1)} / ${(event.total / 1024 / 1024).toFixed(1)} MB`;
   }
   if (event.type === "warning") notice(event.message);
 };
@@ -368,12 +475,19 @@ $("#remove-file").onclick = () => {
   state.source = null; state.pages = []; state.markdown = undefined; fileInput.value = "";
   $("#dropzone").hidden = false; $("#file-bar").hidden = true; $("#process-btn").disabled = true;
   $("#progress-fill").style.width = "0"; $("#progress-label").textContent = "Ready to process"; $("#progress-count").textContent = "0%";
+  state.done = false; state.events = []; state.activeStage = null; state.completedPages = 0;
+  renderPipeline();
   redrawViewer(); redrawThumbnails(); updateOutput();
 };
 $("#process-btn").onclick = processDocument;
 $("#cancel-btn").onclick = () => { state.cancelled = true; engine.cancel(); };
 $("#model-select").value = state.version;
-$("#model-select").onchange = (event) => { state.version = event.target.value; localStorage.setItem("waraqa-model", state.version); };
+$("#model-select").onchange = (event) => {
+  state.version = event.target.value;
+  try { localStorage.setItem("waraqa-model", state.version); } catch {}
+  $("#active-model").textContent = manifest.recognizers[state.version].label;
+  $("#model-state").textContent = "Selected · initializes on first recognition";
+};
 $("#zoom-in").onclick = () => { state.zoom = Math.min(3, state.zoom + .15); redrawViewer(); $("#zoom-value").textContent = `${Math.round(state.zoom * 100)}%`; };
 $("#zoom-out").onclick = () => { state.zoom = Math.max(.4, state.zoom - .15); redrawViewer(); $("#zoom-value").textContent = `${Math.round(state.zoom * 100)}%`; };
 $("#zoom-value").onclick = () => { state.zoom = 1; redrawViewer(); $("#zoom-value").textContent = "Fit"; };
@@ -399,6 +513,9 @@ $("#export-select").onchange = async (event) => {
   catch (error) { notice(error.message, true); }
   event.target.value = "";
 };
+setInterval(() => {
+  if (state.running) renderPipeline();
+}, 250);
 document.querySelectorAll(".tab").forEach((button) => button.onclick = () => {
   state.tab = button.dataset.tab;
   document.querySelectorAll(".tab").forEach((item) => item.classList.toggle("active", item === button));
